@@ -8,7 +8,7 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
-use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, PdRole, SM70ExecutionPlan};
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::pd_wire::{PdControlCmd, PdPrefillTransport, PdStatusSnapshot};
@@ -186,6 +186,12 @@ pub(super) fn build_pp_scheduler(
 
     let kv_pool = PagedKvPool::new(usable_kv_blocks, plan.block_size, allow_prefix_reuse)
         .with_dcp_size(plan.dcp_size);
+    let (mtp_steps, mtp_max_batch) =
+        if model_cfg.family == ModelFamily::HyV4Flash && plan.mtp_steps > 0 {
+            (plan.mtp_steps, plan.max_concurrency.max(1))
+        } else {
+            (0, 0)
+        };
     let mut scheduler = ContinuousScheduler::new(
         kv_pool,
         usable_gdn_slots,
@@ -193,8 +199,8 @@ pub(super) fn build_pp_scheduler(
         plan.prefill_chunk,
         plan.max_context,
         allow_prefix_reuse,
-        0,
-        0,
+        mtp_steps,
+        mtp_max_batch,
         eos_token_ids.to_vec(),
     )
     .with_vocab_size(model_cfg.vocab_size)

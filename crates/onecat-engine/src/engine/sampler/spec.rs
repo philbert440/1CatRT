@@ -42,11 +42,11 @@ pub(crate) fn full_vocab_chunks(
 }
 
 /// Target sampling and verification for MTP-4 / DFlash2-7 rounds.
-pub(in crate::engine) type SpecRejectionOutput =
+pub(crate) type SpecRejectionOutput =
     (Vec<i32>, Vec<i32>, Option<Vec<Option<TokenLogprobInfo>>>);
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::engine) fn execute_sparse_spec_rejection(
+pub(crate) fn execute_sparse_spec_rejection(
     sess: &Session,
     rank: usize,
     world_size: usize,
@@ -87,7 +87,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection(
 
 /// Apply penalties and per-row grammar masks before drawing target tokens.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
+pub(crate) fn execute_sparse_spec_rejection_masked(
     sess: &Session,
     rank: usize,
     world_size: usize,

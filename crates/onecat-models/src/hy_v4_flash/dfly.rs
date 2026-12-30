@@ -73,27 +73,67 @@ impl HyV4FlashRank {
         _bucket_size: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
+        let drafts = self.hy4_proposal_impl(sess, comm, round, stream)?;
+        self.hy4_verify_impl(sess, comm, round, &drafts, stream)
+    }
+
+    /// DFly2.1 parallel-block proposal (`B * k` tokens -> `drafts [B * k]`). Requires the
+    /// drafter weights, which live on the last PP stage.
+    pub(super) fn hy4_proposal_impl(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        round: &MtpRoundInput,
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
         let (max_k, max_b) = match self.dfly.as_ref() {
             Some(d) => (d.steps, d.max_batch),
             None => bail!("Hy4 DFly2.1 drafter not active"),
         };
         let actual_b = round.num_seqs as usize;
         let k = round.mtp_steps as usize;
-        let k1 = k + 1;
         if actual_b == 0 || actual_b > max_b || k == 0 || k > max_k {
             bail!(
                 "invalid Hy4 DFly round: num_seqs={actual_b}, k={k} (max_b={max_b}, max_k={max_k})"
             );
         }
-
         // 1. Upload shared block_table for DFly attention reading backbone KV caches.
         let bt_stride = round.max_blocks_per_seq as usize;
         self.step_io
             .d_block_table
             .copy_from_host_slice(&round.block_table[..actual_b * bt_stride], stream)?;
-
         // 2. Run DFly2.1 parallel-block proposal (`B * k` tokens -> `drafts [B * k]`).
-        let drafts = self.run_dfly_proposal(sess, comm, round, actual_b, k, stream)?;
+        self.run_dfly_proposal(sess, comm, round, actual_b, k, stream)
+    }
+
+    /// Target Verify on every PP stage: Engram snapshot + verify prepare, local backbone
+    /// layers (with PP handoff), and on the last stage the LM head / verify computation.
+    pub(super) fn hy4_verify_impl(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        round: &MtpRoundInput,
+        drafts: &[i32],
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        let actual_b = round.num_seqs as usize;
+        let k = round.mtp_steps as usize;
+        let k1 = k + 1;
+        if actual_b == 0 || k == 0 || drafts.len() < actual_b * k {
+            bail!(
+                "invalid Hy4 DFly verify: num_seqs={actual_b}, k={k}, drafts={}",
+                drafts.len()
+            );
+        }
+        if let Some(ref d) = self.dfly {
+            if actual_b > d.max_batch || k > d.steps {
+                bail!(
+                    "invalid Hy4 DFly verify: num_seqs={actual_b}, k={k} (max_b={}, max_k={})",
+                    d.max_batch,
+                    d.steps
+                );
+            }
+        }
 
         // 3. Snapshot Engram lookback tails before Target Verify, then stage Verify N-grams.
         let verify_total = actual_b * k1;
@@ -127,15 +167,13 @@ impl HyV4FlashRank {
                 stream,
             )?;
         }
-        if let Some(ref mut dfly) = self.dfly {
-            dfly.engram_snap = engram_snap;
-            dfly.verify_tokens_snap = verify_seq_toks;
-        }
+        self.mtp_engram_snap = engram_snap;
+        self.mtp_verify_tokens_snap = verify_seq_toks;
 
         // 4. Backbone Target Verify over `[last_accepted, draft_0..draft_{k-1}]` (`actual_b * (k+1)`).
         let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
             round,
-            &drafts,
+            drafts,
             actual_b,
             false,
             self.dummy_kv_block,
@@ -147,6 +185,9 @@ impl HyV4FlashRank {
         if let Some(ref mut swa) = self.swa_ring {
             swa.stage_mtp_verify_k1(round, actual_b, k1, dst_stride, stream)?;
         }
+        if !self.is_first_stage() {
+            self.pp_recv_before_forward(comm, verify_total as i32, stream)?;
+        }
         self.forward_backbone_to_hidden(
             sess,
             comm,
@@ -157,6 +198,10 @@ impl HyV4FlashRank {
             false,
             stream,
         )?;
+        if !self.is_last_stage() {
+            self.pp_send_after_forward(verify_total as i32, stream)?;
+            return Ok((drafts.to_vec(), Vec::new()));
+        }
 
         // 5. Target Verify LM Head (greedy argmax or full materialized logits for stochastic).
         finish_ngram_verify_lm_head(
@@ -167,7 +212,7 @@ impl HyV4FlashRank {
             &self.scratch.d_workspace,
             verify_total as i32,
             round.materialize_logits,
-            drafts,
+            drafts.to_vec(),
             stream,
         )
     }
@@ -182,31 +227,40 @@ impl HyV4FlashRank {
         if let Some(ref mut swa) = self.swa_ring {
             swa.commit_mtp_sync(&sync.accept_indices);
         }
-        let Some(ref mut dfly) = self.dfly else {
-            return Ok(());
-        };
         let num_seqs = sync.num_seqs.max(0) as usize;
         let k = sync.mtp_steps.max(0) as usize;
         let k1 = k + 1;
         let row_bytes = (self.hidden_size as usize) * 2;
+        let has_dfly = self.dfly.is_some();
+        let max_batch = self.dfly.as_ref().map_or(0, |d| d.max_batch);
+        let engram_snap = std::mem::take(&mut self.mtp_engram_snap);
+        let verify_tokens_snap = std::mem::take(&mut self.mtp_verify_tokens_snap);
         for s in 0..num_seqs {
             let slot = sync.mtp_seq_slots.get(s).copied().unwrap_or(-1);
             let acc_idx = SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
-            if slot >= 0 && (slot as usize) < dfly.max_batch {
-                let src_row = s * k1 + acc_idx;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, (slot as usize) * row_bytes),
-                    DevicePtr::from_buf_offset(&self.scratch.d_block_in, src_row * row_bytes),
-                    row_bytes,
-                    stream,
-                )?;
+            if has_dfly && slot >= 0 && (slot as usize) < max_batch {
+                if let Some(ref dfly) = self.dfly {
+                    let src_row = s * k1 + acc_idx;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(
+                            &dfly.d_seq_hidden,
+                            (slot as usize) * row_bytes,
+                        ),
+                        DevicePtr::from_buf_offset(
+                            &self.scratch.d_block_in,
+                            src_row * row_bytes,
+                        ),
+                        row_bytes,
+                        stream,
+                    )?;
+                }
             }
             // Restore pre-verify Engram tail and advance strictly by accepted tokens `[0..=acc_idx]`.
-            if let Some(v_toks) = dfly.verify_tokens_snap.get(s) {
+            if let Some(v_toks) = verify_tokens_snap.get(s) {
                 let keep = (acc_idx + 1).min(v_toks.len());
                 for (c_idx, ch) in self.engram_channels.iter_mut().enumerate() {
                     if let Some(&(eng_slot, old_hist)) =
-                        dfly.engram_snap.get(c_idx).and_then(|v| v.get(s))
+                        engram_snap.get(c_idx).and_then(|v| v.get(s))
                     {
                         ch.restore_and_advance_slot(eng_slot, old_hist, &v_toks[..keep]);
                     }

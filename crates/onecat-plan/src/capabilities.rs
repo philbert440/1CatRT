@@ -165,7 +165,7 @@ impl ModelFamily {
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: false,
-                supports_pipeline_parallel: false,
+                supports_pipeline_parallel: true,
                 has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: HY4_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,

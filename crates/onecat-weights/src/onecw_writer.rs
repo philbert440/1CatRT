@@ -80,6 +80,7 @@ pub struct OnecwWriter {
     world_size: u32,
     tp_size: u32,
     pp_size: u32,
+    pp_stage: u32,
     model_arch: String,
     dedup_replicated: bool,
     qpn2_prepacked: bool,
@@ -105,12 +106,39 @@ impl OnecwWriter {
         dedup_replicated: bool,
         qpn2_prepacked: bool,
     ) -> Result<Self> {
-        Self::create_with_prefix(
+        Self::create_staged(
             path,
             rank,
             world_size,
             tp_size,
             pp_size,
+            0,
+            model_arch,
+            dedup_replicated,
+            qpn2_prepacked,
+        )
+    }
+
+    /// Creates a `.1cw` v1 file tagged with a pipeline-parallel stage (`header.reserved`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_staged(
+        path: impl Into<PathBuf>,
+        rank: u32,
+        world_size: u32,
+        tp_size: u32,
+        pp_size: u32,
+        pp_stage: u32,
+        model_arch: impl Into<String>,
+        dedup_replicated: bool,
+        qpn2_prepacked: bool,
+    ) -> Result<Self> {
+        Self::create_impl(
+            path,
+            rank,
+            world_size,
+            tp_size,
+            pp_size,
+            pp_stage,
             model_arch,
             dedup_replicated,
             qpn2_prepacked,
@@ -125,6 +153,33 @@ impl OnecwWriter {
         world_size: u32,
         tp_size: u32,
         pp_size: u32,
+        model_arch: impl Into<String>,
+        dedup_replicated: bool,
+        qpn2_prepacked: bool,
+        reserved_prefix: u64,
+    ) -> Result<Self> {
+        Self::create_impl(
+            path,
+            rank,
+            world_size,
+            tp_size,
+            pp_size,
+            0,
+            model_arch,
+            dedup_replicated,
+            qpn2_prepacked,
+            reserved_prefix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_impl(
+        path: impl Into<PathBuf>,
+        rank: u32,
+        world_size: u32,
+        tp_size: u32,
+        pp_size: u32,
+        pp_stage: u32,
         model_arch: impl Into<String>,
         dedup_replicated: bool,
         qpn2_prepacked: bool,
@@ -174,6 +229,7 @@ impl OnecwWriter {
             world_size,
             tp_size,
             pp_size,
+            pp_stage,
             model_arch: model_arch.into(),
             dedup_replicated: dedup_replicated && world_size > 1,
             qpn2_prepacked,
@@ -365,6 +421,7 @@ impl OnecwWriter {
                 self.world_size,
                 self.tp_size,
                 self.pp_size,
+                self.pp_stage,
                 flags,
             );
             file.seek(SeekFrom::Start(0))?;
@@ -403,6 +460,7 @@ impl OnecwWriter {
                 self.world_size,
                 self.tp_size,
                 self.pp_size,
+                self.pp_stage,
                 flags,
             );
             let rewrite_path = temp_path_for(&self.path.with_extension("1cw.rewrite"));
@@ -462,6 +520,7 @@ fn build_header(
     world_size: u32,
     tp_size: u32,
     pp_size: u32,
+    pp_stage: u32,
     flags: u32,
 ) -> OnecwHeader {
     OnecwHeader {
@@ -478,7 +537,7 @@ fn build_header(
         tp_size,
         pp_size,
         flags,
-        reserved: 0,
+        reserved: pp_stage,
     }
 }
 

@@ -4,19 +4,25 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use crate::request::TokenLogprobInfo;
+use crate::scheduler::ScheduledMtpRound;
 
 use super::adaptive_verify::DSPARK_MAX_CONCURRENCY;
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
+use super::hy4_mtp_wire::{
+    Hy4MtpWire, Hy4SamplingWire, decode_proposal_reply, encode_sync,
+};
 use super::radix_sync::plan_micro_batches;
 use super::wire::{
     PpStepResult, PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK,
     STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
-    StageStepReply,
+    StageStepReply, TAG_HY4_MTP_PROPOSE, TAG_HY4_MTP_SYNC, TAG_HY4_MTP_VERIFY, TAG_STEP,
+    TAG_TOKENS, read_frame, write_frame,
 };
+use super::Hy4MtpExecResult;
 
 impl PpCoordinator {
     /// Executes one PP step and returns `PpStepResult` (`accepted_per_seq`, optional per-seq
@@ -32,6 +38,9 @@ impl PpCoordinator {
         step: Arc<PpStepWire>,
         allow_dspark: bool,
     ) -> Result<PpStepResult> {
+        if self.hy4_mode {
+            return self.execute_step_hy4(&step);
+        }
         // Observe KV/MLA block allocations, prefix hits, and evictions on Stage 0 (piggybacked
         // onto outgoing `PpWireFrame` with ZERO extra network RTT).
         self.record_radix_step(&step);
@@ -660,5 +669,161 @@ impl PpCoordinator {
             is_dspark_round: verify_lens.iter().any(|&len| len > 0),
             verify_len_per_seq: verify_lens,
         })
+    }
+}
+
+impl PpCoordinator {
+    /// Hy4/Hy4.1-Flash standard PP step: one synchronous frame through all stages (eager,
+    /// no DSpark verify). The last stage samples and returns one token per sequence.
+    fn execute_step_hy4(&mut self, step: &PpStepWire) -> Result<PpStepResult> {
+        let prefix_deltas = self.take_prefix_deltas();
+        let frame = Arc::new(PpWireFrame {
+            step: step.clone(),
+            mode: STEP_MODE_STANDARD,
+            micro_batch_id: 0,
+            commit_slots: Vec::new(),
+            commit_accept_idx: Vec::new(),
+            kv_copy_src: Vec::new(),
+            kv_copy_dst: Vec::new(),
+            prefix_deltas,
+        });
+        let payload = frame.encode();
+        for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
+            write_frame(sock, TAG_STEP, &payload).with_context(|| {
+                format!("failed sending Hy4 PP stage step to stage {}", idx + 1)
+            })?;
+        }
+        let _ = self.stage0_pool.execute_local_step(Arc::clone(&frame))?;
+        let last_sock = self
+            .peer_streams
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 PP coordinator has no downstream stage"))?;
+        let (tag, reply) =
+            read_frame(last_sock).context("failed reading Hy4 PP TAG_TOKENS from final stage")?;
+        if tag != TAG_TOKENS {
+            bail!("expected TAG_TOKENS from Hy4 final PP stage, got tag {tag}");
+        }
+        let reply = StageStepReply::decode(&reply)?;
+        match reply {
+            StageStepReply::Standard { tokens, logprobs } => Ok(PpStepResult {
+                accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
+                logprobs: (!logprobs.is_empty()).then_some(logprobs),
+                is_dspark_round: false,
+                verify_len_per_seq: Vec::new(),
+            }),
+            other => bail!("unexpected Hy4 PP reply {other:?}"),
+        }
+    }
+
+    /// Hy4/Hy4.1-Flash PP DFly2.1 speculative round:
+    ///   1. Last stage runs the parallel-block draft proposal → `drafts [B * k]`.
+    ///   2. Both stages run the target verify over `B * (k + 1)` tokens (stage 0 sends the
+    ///      iHC streams; the last stage returns drafts + verify tokens / stochastic counts).
+    pub(crate) fn execute_hy4_mtp_round(
+        &mut self,
+        scheduled: &ScheduledMtpRound,
+    ) -> Result<Hy4MtpExecResult> {
+        if self.pp_size != 2 {
+            bail!(
+                "Hy4 PP MTP currently requires pp_size == 2 (got {})",
+                self.pp_size
+            );
+        }
+        if !scheduled.token_masks.is_empty() {
+            bail!("Hy4 PP MTP: grammar token masks are not supported");
+        }
+        let round = scheduled.round.clone();
+        let sampling = scheduled
+            .sampling
+            .iter()
+            .map(|sp| Hy4SamplingWire {
+                temperature: sp.temperature,
+                top_p: sp.top_p,
+                top_k: sp.top_k,
+                min_p: sp.min_p,
+                repetition_penalty: sp.repetition_penalty,
+                presence_penalty: sp.presence_penalty,
+                frequency_penalty: sp.frequency_penalty,
+                logit_bias: sp.logit_bias.clone(),
+                logprobs: sp.logprobs,
+                top_logprobs: sp.top_logprobs,
+            })
+            .collect();
+        let mut wire = Hy4MtpWire {
+            round,
+            all_pure_greedy: scheduled.all_pure_greedy,
+            sampling,
+            seeds: scheduled.seeds.clone(),
+            penalty_csr: scheduled.penalty_csr.as_deref().cloned(),
+            drafts: Vec::new(),
+        };
+        let last_sock = self
+            .peer_streams
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 PP coordinator has no downstream stage"))?;
+        // 1. Proposal on the last (drafter) stage.
+        write_frame(last_sock, TAG_HY4_MTP_PROPOSE, &wire.encode())
+            .context("failed sending Hy4 PP MTP proposal frame")?;
+        let (tag, payload) =
+            read_frame(last_sock).context("failed reading Hy4 PP MTP proposal reply")?;
+        if tag != TAG_TOKENS {
+            bail!("expected TAG_TOKENS for Hy4 PP MTP proposal, got tag {tag}");
+        }
+        let drafts = decode_proposal_reply(&payload)?;
+        // 2. Target verify across both stages.
+        wire.drafts = drafts;
+        let verify_payload = wire.encode();
+        write_frame(last_sock, TAG_HY4_MTP_VERIFY, &verify_payload)
+            .context("failed sending Hy4 PP MTP verify frame")?;
+        let _ = self.stage0_pool.hy4_mtp_verify(Arc::new(wire))?;
+        let (tag, payload) =
+            read_frame(last_sock).context("failed reading Hy4 PP MTP verify reply")?;
+        if tag != TAG_TOKENS {
+            bail!("expected TAG_TOKENS for Hy4 PP MTP verify, got tag {tag}");
+        }
+        match StageStepReply::decode(&payload)? {
+            StageStepReply::Hy4Mtp {
+                drafts,
+                verify,
+                accepted_counts,
+                logprobs,
+            } => Ok(Hy4MtpExecResult {
+                drafts,
+                verify,
+                accepted_counts: (!accepted_counts.is_empty()).then_some(accepted_counts),
+                logprobs: (!logprobs.is_empty()).then_some(logprobs),
+            }),
+            other => bail!("unexpected Hy4 PP MTP reply {other:?}"),
+        }
+    }
+
+    /// Hy4/Hy4.1-Flash PP post-verify sync (SWA ring commit, DFly hidden state, Engram rollback)
+    /// on every stage.
+    pub(crate) fn execute_hy4_mtp_sync(
+        &mut self,
+        sync: &onecat_models::MtpSyncInput,
+    ) -> Result<()> {
+        if self.pp_size != 2 {
+            bail!(
+                "Hy4 PP MTP sync currently requires pp_size == 2 (got {})",
+                self.pp_size
+            );
+        }
+        let last_sock = self
+            .peer_streams
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 PP coordinator has no downstream stage"))?;
+        write_frame(last_sock, TAG_HY4_MTP_SYNC, &encode_sync(sync))
+            .context("failed sending Hy4 PP MTP sync frame")?;
+        let _ = self
+            .stage0_pool
+            .hy4_mtp_sync(Arc::new(sync.clone()))?;
+        let (tag, payload) =
+            read_frame(last_sock).context("failed reading Hy4 PP MTP sync reply")?;
+        if tag != TAG_TOKENS {
+            bail!("expected TAG_TOKENS for Hy4 PP MTP sync, got tag {tag}");
+        }
+        let _ = StageStepReply::decode(&payload)?;
+        Ok(())
     }
 }

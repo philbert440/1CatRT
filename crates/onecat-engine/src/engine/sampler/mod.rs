@@ -31,7 +31,7 @@ mod tests;
 
 use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
-pub(in crate::engine) use self::spec::{
+pub(crate) use self::spec::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
 };
 pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
@@ -112,8 +112,8 @@ pub(super) struct Rank0HostBufs {
     pub(super) top_ids: PinnedBuf<i32>,
 }
 
-pub(in crate::engine) struct SamplerBuffers {
-    pub(in crate::engine) d_out_tokens: DeviceBuffer,
+pub(crate) struct SamplerBuffers {
+    pub(crate) d_out_tokens: DeviceBuffer,
     pub(super) d_temperatures: DeviceBuffer,
     /// Single contiguous rank-0 staging buffer for `[seeds, temps, top_ps, top_ks, min_ps]`.
     pub(super) d_spec_params: Option<DeviceBuffer>,
@@ -147,7 +147,7 @@ pub(in crate::engine) struct SamplerBuffers {
 }
 
 impl SamplerBuffers {
-    pub(in crate::engine) fn alloc(
+    pub(crate) fn alloc(
         sess: &Session,
         rank: usize,
         world_size: usize,
@@ -579,7 +579,7 @@ fn read_standard_logprobs(
 
 /// Non-greedy / penalized / grammar-masked / logprobs sampling for a standard 1-token step.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::engine) fn sample_standard_step(
+pub(crate) fn sample_standard_step(
     sess: &Session,
     rank: usize,
     world_size: usize,

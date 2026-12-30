@@ -100,7 +100,18 @@ impl Hy4FlashConfig {
         block_size: u64,
         kv_codec: KvCodecKind,
     ) -> u64 {
-        let sparse = self.num_sparse_layers() as u64;
+        self.kv_bytes_per_block_for(self.num_sparse_layers(), block_size, kv_codec)
+    }
+
+    /// Sparse-only MLA KV + indexer bytes per block for a given local sparse-layer count
+    /// (used by PP stages that hold only a subset of layers).
+    pub fn kv_bytes_per_block_for(
+        &self,
+        num_sparse_layers: usize,
+        block_size: u64,
+        kv_codec: KvCodecKind,
+    ) -> u64 {
+        let sparse = num_sparse_layers as u64;
         let kv_b = sparse * block_size * self.sparse_kv_bytes_per_token(kv_codec);
         let groups = block_size.div_ceil(self.compressed_indexer_ratio.max(1) as u64);
         let idx_b = sparse * groups * (self.compressed_indexer_head_dim as u64) * 2;
@@ -141,23 +152,30 @@ impl Hy4FlashConfig {
         prefill_chunk: usize,
         mtp_steps: usize,
         prefix_ratio: f32,
+        stage_range: Option<(usize, usize)>,
     ) -> (u64, u64, u64, usize) {
         let block_size = config.block_size;
         let enable_prefix_cache = config.enable_prefix_cache;
+        let (local_sparse, local_swa) = match stage_range {
+            Some((s, e)) => {
+                let e = e.min(self.is_swa_layer.len().max(e));
+                let sp = (s..e)
+                    .filter(|&i| !self.is_swa_layer.get(i).copied().unwrap_or(false))
+                    .count();
+                (sp, (e - s).saturating_sub(sp))
+            }
+            None => (self.num_sparse_layers(), self.num_swa_layers()),
+        };
         let bpb = self
-            .kv_bytes_per_block(
-                model_cfg.num_hidden_layers,
-                block_size as u64,
-                config.kv_codec,
-            )
+            .kv_bytes_per_block_for(local_sparse, block_size as u64, config.kv_codec)
             .max(1);
-        let swa_paired = self.swa_paired_layers();
+        let swa_paired = local_swa.div_ceil(2);
         let kv_dim = self.kv_head_dim();
         let swa_window = self.sliding_window.max(512);
         let max_batch = config.max_concurrency.clamp(1, 64);
         let chunk_eff = prefill_chunk.max(mtp_steps + 1);
         let base_layout = crate::Inkling2CacheLayout::resolve(
-            self.num_sparse_layers(),
+            local_sparse,
             swa_paired,
             0,
             0,
@@ -192,7 +210,7 @@ impl Hy4FlashConfig {
             prefix_ratio,
         );
         let layout = crate::Inkling2CacheLayout::resolve(
-            self.num_sparse_layers(),
+            local_sparse,
             swa_paired,
             0,
             0,
@@ -513,4 +531,34 @@ mod tests {
             123_648
         );
     }
+}
+
+/// Resolves the local layer range of a PP stage pack (`pack_meta.json` when present,
+/// otherwise the default balanced split). Returns `None` for `pp_size <= 1`.
+pub(crate) fn hy4_stage_layer_range(
+    pack_dir: &std::path::Path,
+    config: &crate::EngineConfig,
+    model_cfg: &ModelConfig,
+) -> Option<(usize, usize)> {
+    let pp = config.pp_size.max(1);
+    if pp <= 1 {
+        return None;
+    }
+    let meta_path = pack_dir.join("pack_meta.json");
+    if let Ok(text) = std::fs::read_to_string(&meta_path)
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+        && let (Some(s), Some(e)) = (
+            v.get("start_layer").and_then(Value::as_u64),
+            v.get("end_layer").and_then(Value::as_u64),
+        )
+    {
+        return Some((s as usize, e as usize));
+    }
+    let n = model_cfg.num_hidden_layers;
+    let base = n / pp;
+    let rem = n % pp;
+    let counts: Vec<usize> = (0..pp).map(|s| base + usize::from(s < rem)).collect();
+    let stage = config.pp_stage.min(pp - 1);
+    let start: usize = counts[..stage].iter().sum();
+    Some((start, start + counts[stage]))
 }

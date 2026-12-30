@@ -38,8 +38,8 @@ pub fn pack_hy4_to_onecw(
     if !matches!(tp_size, 1 | 2 | 4 | 8) {
         bail!("Hy4 packer requires tp_size in {{1,2,4,8}} (got {tp_size})");
     }
-    if pp_size != 1 {
-        bail!("Hy4 packer currently supports pp_size=1 (got {pp_size})");
+    if !matches!(pp_size, 1 | 2 | 4) {
+        bail!("Hy4 packer requires pp_size in {{1,2,4}} (got {pp_size})");
     }
     fs::create_dir_all(out_dir)?;
 
@@ -56,10 +56,37 @@ pub fn pack_hy4_to_onecw(
             .meta("model.dfly_layers.0.input_layernorm.weight")
             .is_some();
 
+    let pp_partition =
+        resolve_hy4_pp_partition(model_cfg.num_hidden_layers, pp_size, opts.layer_split.as_deref())?;
+    let pp_stage = opts.pp_stage;
+    if pp_stage >= pp_size {
+        bail!("invalid --pp-stage {pp_stage} for --pp {pp_size}");
+    }
+    let start_layer: usize = pp_partition[..pp_stage].iter().sum();
+    let end_layer: usize = start_layer + pp_partition[pp_stage];
+    let is_first_stage = pp_stage == 0;
+    let is_last_stage = pp_stage + 1 == pp_size;
+    if has_dfly && pp_size > 1 {
+        let last_start: usize = pp_partition[..pp_size - 1].iter().sum();
+        for &t in &hy4.dfly_target_kv_layers {
+            if t < last_start || t >= model_cfg.num_hidden_layers {
+                bail!(
+                    "DFly target KV layer {t} falls outside the last PP stage [{last_start}..{}) — \
+                     use --layer-split so the last stage starts at or before layer {t}",
+                    model_cfg.num_hidden_layers
+                );
+            }
+        }
+    }
+
     info!(
         model = %model_path.display(),
         layers = model_cfg.num_hidden_layers,
         tp = tp_size,
+        pp = pp_size,
+        pp_stage,
+        start_layer,
+        end_layer,
         wna16 = wna16_cfg.is_some(),
         w8_shared_sidecar = w8_sidecar.is_some(),
         engram_tables = hy4.engram_layers.len(),
@@ -70,12 +97,13 @@ pub fn pack_hy4_to_onecw(
     let mut writers = Vec::with_capacity(tp_size);
     for rank in 0..tp_size {
         let rank_path = out_dir.join(format!("rank{rank}.1cw"));
-        writers.push(OnecwWriter::create(
+        writers.push(OnecwWriter::create_staged(
             &rank_path,
             rank as u32,
             tp_size as u32,
             tp_size as u32,
-            1,
+            pp_size as u32,
+            pp_stage as u32,
             &model_cfg.architecture,
             opts.dedup_replicated,
             opts.prepack_qpn2,
@@ -85,25 +113,31 @@ pub fn pack_hy4_to_onecw(
     let lm_head_sharded = tp_size > 1 && model_cfg.vocab_size.is_multiple_of(tp_size);
 
     // Phase 1: Replicated global + per-layer + DFly2.1 weights
-    emit_rep_fp16_all(
-        &mut writers,
-        &src,
-        "model.embed_tokens.weight",
-        "embed_tokens.weight",
-    )?;
-    emit_rep_fp16_all(&mut writers, &src, "model.norm.weight", "norm.weight")?;
-    for (sk, dk) in [
-        ("model.hc_head.hc_head_fn", "hc_head.fn"),
-        ("model.hc_head.hc_head_scale", "hc_head.scale"),
-        ("model.hc_head.hc_head_base", "hc_head.base"),
-    ] {
-        emit_rep_f32_all(&mut writers, &src, sk, dk)?;
+    // `embed_tokens` lives on the first stage; when DFly is packed on the last stage the
+    // drafter also embeds anchor tokens through the target table (same rule as vLLM PR #70300).
+    if is_first_stage || (has_dfly && is_last_stage) {
+        emit_rep_fp16_all(
+            &mut writers,
+            &src,
+            "model.embed_tokens.weight",
+            "embed_tokens.weight",
+        )?;
     }
-    if !lm_head_sharded {
-        emit_rep_fp16_all(&mut writers, &src, "lm_head.weight", "lm_head.weight")?;
+    if is_last_stage {
+        emit_rep_fp16_all(&mut writers, &src, "model.norm.weight", "norm.weight")?;
+        for (sk, dk) in [
+            ("model.hc_head.hc_head_fn", "hc_head.fn"),
+            ("model.hc_head.hc_head_scale", "hc_head.scale"),
+            ("model.hc_head.hc_head_base", "hc_head.base"),
+        ] {
+            emit_rep_f32_all(&mut writers, &src, sk, dk)?;
+        }
+        if !lm_head_sharded {
+            emit_rep_fp16_all(&mut writers, &src, "lm_head.weight", "lm_head.weight")?;
+        }
     }
 
-    for i in 0..model_cfg.num_hidden_layers {
+    for i in start_layer..end_layer {
         let has_engram = hy4.engram_layers.iter().any(|e| e.layer_idx == i);
         emit_hy4_layer_replicated(
             &mut writers,
@@ -118,12 +152,12 @@ pub fn pack_hy4_to_onecw(
         )?;
     }
 
-    if has_dfly {
+    if has_dfly && is_last_stage {
         emit_dfly_replicated(&mut writers, &src, hy4.dfly_num_layers)?;
     }
 
     // Phase 2: Sharded weights (lm_head, per-layer MLA + MLP/LatentMoE + Engram, DFly2.1)
-    if lm_head_sharded {
+    if lm_head_sharded && is_last_stage {
         pack_row_sharded_fp16(&mut writers, &src, "lm_head.weight", "lm_head.weight")?;
     }
 
@@ -139,7 +173,7 @@ pub fn pack_hy4_to_onecw(
         hy4.engram_n_head_per_ngram * hy4.engram_max_ngram_size.saturating_sub(1);
     let mut w8_shared_layers = 0usize;
 
-    for i in 0..model_cfg.num_hidden_layers {
+    for i in start_layer..end_layer {
         let is_swa = hy4.is_swa_layer.get(i).copied().unwrap_or(false);
         let is_dense = hy4.is_dense_mlp_layer.get(i).copied().unwrap_or(i == 0);
         let num_heads = if is_swa {
@@ -197,7 +231,7 @@ pub fn pack_hy4_to_onecw(
         }
     }
 
-    if has_dfly {
+    if has_dfly && is_last_stage {
         for d in 0..hy4.dfly_num_layers {
             pack_hy4_mla_sharded(
                 &mut writers,
@@ -239,6 +273,9 @@ pub fn pack_hy4_to_onecw(
 
     // Link host-offloaded FP8 Engram safetensors shards into out_dir (zero-copy hardlink/symlink)
     for spec in &hy4.engram_layers {
+        if spec.layer_idx < start_layer || spec.layer_idx >= end_layer {
+            continue;
+        }
         let fname = format!("hy4-engram-fp8-{:02}.safetensors", spec.layer_idx);
         let src_file = model_path.join(&fname);
         let dst_file = out_dir.join(&fname);
@@ -277,6 +314,10 @@ pub fn pack_hy4_to_onecw(
         "num_experts": model_cfg.num_experts,
         "tp_size": tp_size,
         "pp_size": pp_size,
+        "pp_stage": pp_stage,
+        "start_layer": start_layer,
+        "end_layer": end_layer,
+        "layer_split": pp_partition,
         "qpn2_prepacked": opts.prepack_qpn2,
         "dedup_replicated": opts.dedup_replicated && tp_size > 1,
         "lm_head_sharded": lm_head_sharded,
@@ -302,6 +343,58 @@ pub fn pack_hy4_to_onecw(
         has_mtp: false,
         has_dflash2: has_dfly,
     })
+}
+
+fn resolve_hy4_pp_partition(
+    num_layers: usize,
+    pp_size: usize,
+    layer_split: Option<&str>,
+) -> Result<Vec<usize>> {
+    if pp_size == 0 {
+        bail!("invalid pp_size=0");
+    }
+    if let Some(raw) = layer_split {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("--layer-split is empty");
+        }
+        let counts: Vec<usize> = trimmed
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .parse::<usize>()
+                    .map_err(|_| anyhow::anyhow!("invalid --layer-split entry '{s}'"))
+            })
+            .collect::<Result<_>>()?;
+        if counts.len() != pp_size {
+            bail!(
+                "--layer-split '{}' has {} entries, expected pp_size={pp_size}",
+                trimmed,
+                counts.len()
+            );
+        }
+        if counts.iter().any(|&c| c == 0) {
+            bail!("--layer-split entries must be > 0");
+        }
+        let sum: usize = counts.iter().sum();
+        if sum != num_layers {
+            bail!("--layer-split sums to {sum}, expected num_hidden_layers={num_layers}");
+        }
+        return Ok(counts);
+    }
+    if pp_size == 1 {
+        return Ok(vec![num_layers]);
+    }
+    // Default PP2 split for the 42-layer Hy4/Hy4.1-Flash family: 21 + 21
+    // (keeps all DFly target KV layers [25,29,33,37,41] on the last stage).
+    if pp_size == 2 && num_layers == 42 {
+        return Ok(vec![21, 21]);
+    }
+    let base = num_layers / pp_size;
+    let rem = num_layers % pp_size;
+    Ok((0..pp_size)
+        .map(|s| base + usize::from(s < rem))
+        .collect())
 }
 
 fn emit_dfly_replicated(

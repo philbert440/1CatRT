@@ -264,7 +264,11 @@ __global__ __launch_bounds__(128, 4) void wna16_decode_sm86_kernel(
   };
 
   const float bval = (bias != nullptr) ? __half2float(__ldg(bias + col)) : 0.0f;
-  for (int mi = 0; mi < m; ++mi) {
+  // One block-row per M (grid.y = m) so MTP verify batches run in parallel
+  // instead of re-reading every weight m times inside one block.
+  const int mi = static_cast<int>(blockIdx.y);
+  if (mi >= m) return;
+  {
     const uint4* a_row =
         reinterpret_cast<const uint4*>(input + static_cast<size_t>(mi) * k);
     float acc = 0.0f;
@@ -284,9 +288,8 @@ __global__ __launch_bounds__(128, 4) void wna16_decode_sm86_kernel(
       } else {
         g += bval;
       }
-      output[static_cast<size_t>(mi) * n_out + col] = __float2half(g);
+      if (col_ok) output[static_cast<size_t>(mi) * n_out + col] = __float2half(g);
     }
-    __syncthreads();
   }
 }
 
@@ -424,7 +427,8 @@ extern "C" OnecatStatus onecat_gemm_wna16(OnecatSession sess,
 
   // Decode fast path (M <= 16)
   if (desc->m <= 16) {
-    const dim3 grid(static_cast<unsigned>(ceil_div(n_out, 32)));
+    const dim3 grid(static_cast<unsigned>(ceil_div(n_out, 32)),
+                    static_cast<unsigned>(desc->m));
     if (desc->bits == 4 && is_qpn) {
       wna16_decode_sm86_kernel<true, true><<<grid, 128, 0, cu_stream>>>(
           desc->qweight, static_cast<const half*>(desc->scales), desc->qzeros,

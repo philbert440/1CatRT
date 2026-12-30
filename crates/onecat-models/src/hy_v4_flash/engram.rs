@@ -152,6 +152,55 @@ pub(crate) fn compute_engram_multipliers(
 // Per-rank Host-RAM FP8 Engram Table & Per-Step Gather Staging
 // ============================================================================
 
+/// Where the per-rank FP8 Engram rows live.
+///
+/// - `Ram` (default): the rank's row slice is copied into host RAM at load
+///   (`~64 GB / tp` per rank for Hy4.1-flash).
+/// - `Disk` (`ONECAT_HY4_ENGRAM_DISK=1`): the table stays in the safetensors
+///   shard and rows are fetched with `pread` on demand (zero resident copy;
+///   hot pages live in the OS page cache only).
+pub(super) enum Hy4EngramRows {
+    Ram {
+        weights_fp8: Vec<u8>,
+        scales_bf16: Vec<u8>,
+    },
+    Disk {
+        weights: onecat_weights::safetensors::TensorRowReader,
+        scales: onecat_weights::safetensors::TensorRowReader,
+    },
+}
+
+impl Hy4EngramRows {
+    /// Copies one row (`weights_fp8[head_dim]` + `scales_bf16[2]`) into the
+    /// pinned staging buffers. `local_idx` is relative to `vocab_start`.
+    #[inline]
+    fn copy_row(
+        &self,
+        local_idx: usize,
+        vocab_start: i64,
+        raw: &mut [u8],
+        sc: &mut [u8],
+    ) -> Result<()> {
+        match self {
+            Self::Ram {
+                weights_fp8,
+                scales_bf16,
+            } => {
+                let hd = raw.len();
+                raw.copy_from_slice(&weights_fp8[local_idx * hd..(local_idx + 1) * hd]);
+                sc.copy_from_slice(&scales_bf16[local_idx * 2..(local_idx + 1) * 2]);
+                Ok(())
+            }
+            Self::Disk { weights, scales } => {
+                let global_row = (vocab_start + local_idx as i64) as usize;
+                weights.read_row_into(global_row, raw)?;
+                scales.read_row_into(global_row, sc)?;
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) struct Hy4EngramChannel {
     pub(super) head_start: usize,
     pub(super) local_heads: usize,
@@ -165,9 +214,8 @@ pub(super) struct Hy4EngramChannel {
     pub(super) multipliers: Vec<i64>,
     pub(super) primes: Vec<i64>,
     pub(super) offsets: Vec<i64>,
-    // Host-RAM slice owned by this TP rank: [local_rows * head_dim] FP8 E4M3 + [local_rows * 2] BF16 scales
-    pub(super) weights_fp8: Vec<u8>,
-    pub(super) scales_bf16: Vec<u8>,
+    // Per-rank FP8 E4M3 rows + BF16 scales: either host-RAM slices or SSD-backed `pread`
+    pub(super) rows: Hy4EngramRows,
     // Pinned host staging buffers for fast async H2D
     pub(super) h_raw: PinnedBuf<u8>,
     pub(super) h_scales: PinnedBuf<u8>,
@@ -244,18 +292,45 @@ impl Hy4EngramChannel {
             spec.layer_idx
         );
         let s_key = format!("{w_key}_scale_inv");
-        let weights_fp8 = sf.read_row_slice(&w_key, vocab_start as usize, local_rows)?;
-        let scales_bf16 = sf.read_row_slice(&s_key, vocab_start as usize, local_rows)?;
-        if weights_fp8.len() != local_rows * head_dim || scales_bf16.len() != local_rows * 2 {
-            bail!(
-                "Hy4 Engram shard '{}' unexpected slice sizes: w={} (want {}), s={} (want {})",
-                shard_path.display(),
-                weights_fp8.len(),
-                local_rows * head_dim,
-                scales_bf16.len(),
-                local_rows * 2
-            );
-        }
+        let engram_disk = std::env::var_os("ONECAT_HY4_ENGRAM_DISK")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        let rows = if engram_disk {
+            let weights = onecat_weights::safetensors::TensorRowReader::open(&sf, &w_key)?;
+            let scales = onecat_weights::safetensors::TensorRowReader::open(&sf, &s_key)?;
+            if weights.row_bytes() != head_dim
+                || scales.row_bytes() != 2
+                || weights.total_rows() != scales.total_rows()
+                || weights.total_rows() < (vocab_end as usize)
+            {
+                bail!(
+                    "Hy4 Engram shard '{}' unexpected tensor shape: w=({}, {} B/row), s=({}, {} B/row), need rows >= {}",
+                    shard_path.display(),
+                    weights.total_rows(),
+                    weights.row_bytes(),
+                    scales.total_rows(),
+                    scales.row_bytes(),
+                    vocab_end
+                );
+            }
+            Hy4EngramRows::Disk { weights, scales }
+        } else {
+            let weights_fp8 = sf.read_row_slice(&w_key, vocab_start as usize, local_rows)?;
+            let scales_bf16 = sf.read_row_slice(&s_key, vocab_start as usize, local_rows)?;
+            if weights_fp8.len() != local_rows * head_dim || scales_bf16.len() != local_rows * 2 {
+                bail!(
+                    "Hy4 Engram shard '{}' unexpected slice sizes: w={} (want {}), s={} (want {})",
+                    shard_path.display(),
+                    weights_fp8.len(),
+                    local_rows * head_dim,
+                    scales_bf16.len(),
+                    local_rows * 2
+                );
+            }
+            Hy4EngramRows::Ram {
+                weights_fp8,
+                scales_bf16,
+            }
+        };
 
         let max_rows = max_step_tokens * local_heads;
         Ok(Self {
@@ -271,8 +346,7 @@ impl Hy4EngramChannel {
             multipliers,
             primes: spec.primes.clone(),
             offsets,
-            weights_fp8,
-            scales_bf16,
+            rows,
             h_raw: PinnedBuf::filled(max_rows * head_dim, 0u8)?,
             h_scales: PinnedBuf::filled(max_rows * 2, 0u8)?,
             h_owned: PinnedBuf::filled(max_rows, 0u8)?,
@@ -380,10 +454,12 @@ impl Hy4EngramChannel {
                                 if local_idx >= 0 && (local_idx as usize) < self.local_rows {
                                     let li = local_idx as usize;
                                     own_dst[row_id] = 1;
-                                    raw_dst[row_id * hd..(row_id + 1) * hd]
-                                        .copy_from_slice(&self.weights_fp8[li * hd..(li + 1) * hd]);
-                                    sc_dst[row_id * 2..(row_id + 1) * 2]
-                                        .copy_from_slice(&self.scales_bf16[li * 2..(li + 1) * 2]);
+                                    self.rows.copy_row(
+                                        li,
+                                        self.vocab_start,
+                                        &mut raw_dst[row_id * hd..(row_id + 1) * hd],
+                                        &mut sc_dst[row_id * 2..(row_id + 1) * 2],
+                                    )?;
                                 }
                             }
                         }
@@ -533,10 +609,12 @@ impl Hy4EngramChannel {
                                 if local_idx >= 0 && (local_idx as usize) < self.local_rows {
                                     let li = local_idx as usize;
                                     own_dst[row_id] = 1;
-                                    raw_dst[row_id * hd..(row_id + 1) * hd]
-                                        .copy_from_slice(&self.weights_fp8[li * hd..(li + 1) * hd]);
-                                    sc_dst[row_id * 2..(row_id + 1) * 2]
-                                        .copy_from_slice(&self.scales_bf16[li * 2..(li + 1) * 2]);
+                                    self.rows.copy_row(
+                                        li,
+                                        self.vocab_start,
+                                        &mut raw_dst[row_id * hd..(row_id + 1) * hd],
+                                        &mut sc_dst[row_id * 2..(row_id + 1) * 2],
+                                    )?;
                                 }
                             }
                         }

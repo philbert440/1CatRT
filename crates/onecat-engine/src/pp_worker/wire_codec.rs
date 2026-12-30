@@ -9,7 +9,8 @@ use crate::request::{MAX_TOP_LOGPROBS, TokenLogprobInfo};
 
 use super::block_table_sync::BlockTableDelta;
 use super::wire::{
-    REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK, REPLY_STATUS_VERIFY6_DSPARK,
+    REPLY_STATUS_ERR, REPLY_STATUS_HY4_MTP, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK,
+    REPLY_STATUS_VERIFY6_DSPARK,
 };
 use super::wire_ext::{
     decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
@@ -402,6 +403,7 @@ impl PpWireFrame {
         w.u8(u8::from(s.input.is_pure_decode));
         w.vec_i32(&s.input.token_ids);
         w.vec_i32(&s.input.positions);
+        w.vec_i32(&s.input.slot_mapping);
         if bt_deltas.is_some() {
             w.u32(0);
         } else {
@@ -413,6 +415,12 @@ impl PpWireFrame {
         w.vec_i32(&s.input.reset_state_slots);
         w.vec_i32(&s.input.logit_token_indices);
         w.vec_i32(&s.input.rope_pos_deltas);
+        w.vec_i32(&s.input.mtp_shifted_tokens);
+        w.vec_i32(&s.input.mtp_seq_slots);
+        w.u32(s.input.mtp_produces_output.len() as u32);
+        for &b in &s.input.mtp_produces_output {
+            w.u8(u8::from(b));
+        }
         w.u32(s.input.engram_prefix_seeds.len() as u32);
         for seed3 in &s.input.engram_prefix_seeds {
             w.i32(seed3[0]);
@@ -475,6 +483,7 @@ impl PpWireFrame {
         let is_pure_decode = r.u8()? != 0;
         let token_ids = r.vec_i32()?;
         let positions = r.vec_i32()?;
+        let slot_mapping = r.vec_i32()?;
         let block_table = r.vec_i32()?;
         let seq_lens = r.vec_i32()?;
         let query_start_loc = r.vec_i32()?;
@@ -482,6 +491,16 @@ impl PpWireFrame {
         let reset_state_slots = r.vec_i32()?;
         let logit_token_indices = r.vec_i32()?;
         let rope_pos_deltas = r.vec_i32()?;
+        let mtp_shifted_tokens = r.vec_i32()?;
+        let mtp_seq_slots = r.vec_i32()?;
+        let n_mtp_prod = r.u32()? as usize;
+        if n_mtp_prod > r.remaining() {
+            bail!("wire frame truncated for mtp_produces_output");
+        }
+        let mut mtp_produces_output = Vec::with_capacity(n_mtp_prod);
+        for _ in 0..n_mtp_prod {
+            mtp_produces_output.push(r.u8()? != 0);
+        }
         let n_seeds = r.u32()? as usize;
         let mut engram_prefix_seeds = Vec::with_capacity(n_seeds);
         for _ in 0..n_seeds {
@@ -508,7 +527,7 @@ impl PpWireFrame {
                         lora_adapter_ids: Vec::new(),
                         token_ids,
                         positions,
-                        slot_mapping: Vec::new(),
+                        slot_mapping,
                         block_table,
                         max_blocks_per_seq,
                         seq_lens,
@@ -521,9 +540,9 @@ impl PpWireFrame {
                         max_q_len,
                         max_kv_len,
                         is_pure_decode,
-                        mtp_shifted_tokens: Vec::new(),
-                        mtp_seq_slots: Vec::new(),
-                        mtp_produces_output: Vec::new(),
+                        mtp_shifted_tokens,
+                        mtp_seq_slots,
+                        mtp_produces_output,
                         engram_prefix_seeds,
                         vision_inputs: Vec::new(),
                         mrope_positions: None,
@@ -579,6 +598,12 @@ pub(super) enum StageStepReply {
         new_drafts: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
     },
+    Hy4Mtp {
+        drafts: Vec<i32>,
+        verify: Vec<i32>,
+        accepted_counts: Vec<i32>,
+        logprobs: Vec<Option<TokenLogprobInfo>>,
+    },
 }
 
 impl PartialEq for StageStepReply {
@@ -621,6 +646,20 @@ impl PartialEq for StageStepReply {
                     logprobs: l2,
                 },
             ) => c1 == c2 && t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2),
+            (
+                Self::Hy4Mtp {
+                    drafts: d1,
+                    verify: v1,
+                    accepted_counts: c1,
+                    logprobs: l1,
+                },
+                Self::Hy4Mtp {
+                    drafts: d2,
+                    verify: v2,
+                    accepted_counts: c2,
+                    logprobs: l2,
+                },
+            ) => d1 == d2 && v1 == v2 && c1 == c2 && logprobs_bits_eq(l1, l2),
             _ => false,
         }
     }
@@ -684,6 +723,24 @@ impl StageStepReply {
                 encode_logprobs(&mut w, logprobs);
                 w.buf
             }
+            Self::Hy4Mtp {
+                drafts,
+                verify,
+                accepted_counts,
+                logprobs,
+            } => {
+                let mut w = WireWriter::with_capacity(
+                    28 + (drafts.len() + verify.len() + accepted_counts.len()) * 4
+                        + logprobs_wire_capacity(logprobs),
+                );
+                w.u8(REPLY_STATUS_HY4_MTP);
+                w.u32(micro_batch_id);
+                w.vec_i32(drafts);
+                w.vec_i32(verify);
+                w.vec_i32(accepted_counts);
+                encode_logprobs(&mut w, logprobs);
+                w.buf
+            }
         }
     }
 
@@ -726,6 +783,18 @@ impl StageStepReply {
                     accepted_counts,
                     accepted_tokens,
                     new_drafts,
+                    logprobs,
+                }
+            }
+            REPLY_STATUS_HY4_MTP => {
+                let drafts = r.vec_i32()?;
+                let verify = r.vec_i32()?;
+                let accepted_counts = r.vec_i32()?;
+                let logprobs = decode_logprobs(&mut r)?;
+                Self::Hy4Mtp {
+                    drafts,
+                    verify,
+                    accepted_counts,
                     logprobs,
                 }
             }

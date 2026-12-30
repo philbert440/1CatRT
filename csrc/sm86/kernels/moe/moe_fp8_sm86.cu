@@ -984,18 +984,3 @@ extern "C" OnecatStatus onecat_moe_fp16_geglu_forward(
   }
   return st;
 }
-
-extern "C" OnecatStatus onecat_moe_wna16_forward(OnecatSession sess,
-                                                 const OnecatMoeWna16Desc* desc,
-                                                 OnecatStream stream) {
-  if (!desc || desc->num_tokens < 0) return ONECAT_ERR_INVALID_ARG;
-  if (desc->num_tokens == 0) return ONECAT_OK;
-  // Clean per-slot WNA16 MoE execution reusing onecat_gemm_wna16 / dequant
-  onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
-  if (dg.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dg.err, "onecat_moe_wna16_forward");
-  }
-  onecat::detail::set_last_error(
-      "onecat_moe_wna16_forward: not yet enabled for quantized WNA16 MoE");
-  return ONECAT_ERR_UNSUPPORTED;
-}

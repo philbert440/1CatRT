@@ -109,9 +109,90 @@ pub(super) fn pp_coordinator_loop(
             continue;
         };
 
-        let ScheduledWork::Standard(mut scheduled) = work else {
-            error!("MTP round scheduled unexpectedly on PP coordinator");
-            break;
+        let mut scheduled = match work {
+            ScheduledWork::Standard(s) => s,
+            ScheduledWork::MtpRound(mut scheduled_mtp) => {
+                if !pp_coord.hy4_mode {
+                    error!("MTP round scheduled unexpectedly on PP coordinator");
+                    break;
+                }
+                for slot in scheduled_mtp.released_gdn_slots.drain(..) {
+                    pp_coord.release_finished_slot(slot);
+                }
+                let active_seqs = scheduled_mtp.seq_ids.len();
+                let active_k = scheduled_mtp.round.mtp_steps.max(0) as usize;
+                let t_round = Instant::now();
+                let exec = match pp_coord.execute_hy4_mtp_round(&scheduled_mtp) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        error!(error = %e, "Hy4 PP MTP round failed");
+                        break;
+                    }
+                };
+                let round_s = t_round.elapsed().as_secs_f64();
+                let round_us = (round_s.max(0.0) * 1_000_000.0).round() as u64;
+                let (commit_stats, maybe_sync) = if scheduled_mtp.has_stop_strings {
+                    scheduler.commit_mtp_round_with_counts(
+                        &scheduled_mtp,
+                        &exec.drafts,
+                        &exec.verify,
+                        exec.accepted_counts.as_deref(),
+                        exec.logprobs.as_deref(),
+                        None,
+                        &tokenizer,
+                    )
+                } else {
+                    let (cs, sync, deferred) = scheduler.commit_mtp_round_fast_with_counts(
+                        &scheduled_mtp,
+                        &exec.drafts,
+                        &exec.verify,
+                        exec.accepted_counts.as_deref(),
+                        exec.logprobs.as_deref(),
+                        None,
+                    );
+                    scheduler.flush_emissions(deferred, &tokenizer);
+                    (cs, sync)
+                };
+                if let Some(sync_input) = maybe_sync {
+                    if let Err(e) = pp_coord.execute_hy4_mtp_sync(&sync_input) {
+                        error!(error = %e, "Hy4 PP MTP sync failed");
+                        break;
+                    }
+                }
+                scheduler.observe_step_timing(true, round_us);
+                total_completion_tokens += commit_stats.decode_tokens as u64;
+                mtp_rounds += commit_stats.mtp_rounds as u64;
+                mtp_accepted_tokens += commit_stats.mtp_accepted_tokens as u64;
+                spec_telemetry.record_spec_batch(
+                    active_seqs,
+                    active_k,
+                    commit_stats.mtp_rounds,
+                    commit_stats.mtp_draft_proposed,
+                    commit_stats.mtp_draft_accepted,
+                    commit_stats.mtp_draft_delivered,
+                    commit_stats.mtp_verified_tokens,
+                    commit_stats.mtp_accepted_tokens,
+                    round_us,
+                );
+                if round_s > 0.0 && commit_stats.decode_tokens > 0 {
+                    last_decode_tps = commit_stats.decode_tokens as f64 / round_s;
+                }
+                shared.record_progress(true);
+                update_stats(
+                    &shared,
+                    &scheduler,
+                    total_prompt_tokens,
+                    total_completion_tokens,
+                    last_prefill_tps,
+                    last_decode_tps,
+                    mtp_steps,
+                    mtp_rounds,
+                    mtp_accepted_tokens,
+                    &spec_telemetry,
+                    false,
+                );
+                continue;
+            }
         };
         // Release any slots freed by client cancellations or preemptions before dispatching the step
         // so in-flight verify micro-batches, staging blocks, radix state, and Stage-3 penalty

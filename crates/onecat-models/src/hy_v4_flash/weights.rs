@@ -14,6 +14,9 @@ use super::types::{
 };
 
 pub(super) struct ResolvedHy4Weights {
+    pub(super) start_layer: usize,
+    pub(super) end_layer: usize,
+    pub(super) total_layers: usize,
     pub(super) embed_tokens: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) hc_head: Hy4IhcWeights,
@@ -48,21 +51,59 @@ pub(super) fn resolve_hy4_weights(
     rank: usize,
 ) -> Result<ResolvedHy4Weights> {
     let tp = plan.tp_size;
-    let embed_tokens = req_ptr(arena, "embed_tokens.weight")?;
-    let final_norm = req_ptr(arena, "norm.weight")?;
-    let hc_head = bind_ihc(arena, "hc_head")?;
-    let lm_head = req_ptr(arena, "lm_head.weight")?;
-    let (lm_meta, _) = arena.get("lm_head.weight")?;
-    let vocab_local = lm_meta.shape.first().copied().unwrap_or(0) as i32;
-    let lm_head_sharded = vocab_local < model_cfg.vocab_size as i32;
-    let vocab_offset = if lm_head_sharded {
-        (rank as i32) * vocab_local
+    let total_layers = model_cfg.num_hidden_layers;
+    let mut present = Vec::new();
+    for i in 0..total_layers {
+        if arena.has(&format!("layers.{i}.input_layernorm.weight")) {
+            present.push(i);
+        }
+    }
+    let Some(&start_layer) = present.first() else {
+        bail!("Hy4 WeightArena has no `layers.*.input_layernorm.weight` tensors");
+    };
+    let Some(&last_layer) = present.last() else {
+        bail!("Hy4 WeightArena has no `layers.*.input_layernorm.weight` tensors");
+    };
+    let end_layer = last_layer + 1;
+    if present.len() != end_layer - start_layer {
+        bail!("Hy4 WeightArena has non-contiguous stage layers {present:?}");
+    }
+    let is_first_stage = start_layer == 0;
+    let is_last_stage = end_layer == total_layers;
+    // First stage embeds token ids; the last stage also carries `embed_tokens` when DFly
+    // is present because the drafter embeds anchor/draft tokens through the target table.
+    let embed_tokens = if is_first_stage || arena.has("embed_tokens.weight") {
+        req_ptr(arena, "embed_tokens.weight")?
     } else {
-        0
+        DevicePtr::null()
+    };
+    let final_norm = if is_last_stage {
+        req_ptr(arena, "norm.weight")?
+    } else {
+        DevicePtr::null()
+    };
+    let hc_head = if is_last_stage {
+        bind_ihc(arena, "hc_head")?
+    } else {
+        Hy4IhcWeights {
+            fn_w: DevicePtr::null(),
+            scale: DevicePtr::null(),
+            base: DevicePtr::null(),
+        }
+    };
+    let (lm_head, vocab_local, lm_head_sharded, vocab_offset) = if is_last_stage {
+        let lm_head = req_ptr(arena, "lm_head.weight")?;
+        let (lm_meta, _) = arena.get("lm_head.weight")?;
+        let vocab_local = lm_meta.shape.first().copied().unwrap_or(0) as i32;
+        let sharded = vocab_local < model_cfg.vocab_size as i32;
+        let offset = if sharded { (rank as i32) * vocab_local } else { 0 };
+        (lm_head, vocab_local, sharded, offset)
+    } else {
+        (DevicePtr::null(), 0, false, 0)
     };
 
     let mut dense_inter_local = (model_cfg.intermediate_size / tp) as i32;
-    let mut layers = Vec::with_capacity(model_cfg.num_hidden_layers);
+    let mut layers = Vec::with_capacity(end_layer - start_layer);
     let mut engram_lookup_tables = Vec::new();
     let mut sparse_counter = 0usize;
     let mut swa_counter = 0usize;
@@ -70,8 +111,15 @@ pub(super) fn resolve_hy4_weights(
     let total_engram_heads =
         hy4.engram_n_head_per_ngram * hy4.engram_max_ngram_size.saturating_sub(1);
     let local_engram_heads = (total_engram_heads / tp) as i32;
+    // Local-stage Engram specs (global channel order preserved within the stage).
+    let local_engram_specs: Vec<(usize, &onecat_plan::Hy4EngramLayerSpec)> = hy4
+        .engram_layers
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| spec.layer_idx >= start_layer && spec.layer_idx < end_layer)
+        .collect();
 
-    for i in 0..model_cfg.num_hidden_layers {
+    for i in start_layer..end_layer {
         let lp = format!("layers.{i}");
         let is_swa = hy4.is_swa_layer.get(i).copied().unwrap_or(false);
         let is_dense = hy4.is_dense_mlp_layer.get(i).copied().unwrap_or(i == 0);
@@ -244,10 +292,9 @@ pub(super) fn resolve_hy4_weights(
             }))
         };
 
-        let engram = hy4
-            .engram_layers
+        let engram = local_engram_specs
             .iter()
-            .position(|e| e.layer_idx == i)
+            .position(|(_, e)| e.layer_idx == i)
             .map(|ch_idx| -> Result<Hy4EngramGpuWeights> {
                 let egp = format!("{lp}.engram");
                 let lt = req_ptr(arena, &format!("{egp}.lookup_table"))?;
@@ -283,6 +330,9 @@ pub(super) fn resolve_hy4_weights(
     }
 
     Ok(ResolvedHy4Weights {
+        start_layer,
+        end_layer,
+        total_layers,
         embed_tokens,
         final_norm,
         hc_head,

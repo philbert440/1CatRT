@@ -535,7 +535,7 @@ fn compute_generic_vram_budget(
             * 1.03)
             .ceil() as u64;
     let estimated_weights_bytes =
-        match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
+        match pack_probe.filter(|p| p.arena_bytes > 0) {
             Some(p) => p.arena_bytes.saturating_add(p.vision_sidecar_bytes),
             None => formula_weights_bytes,
         };
@@ -671,6 +671,16 @@ fn compute_generic_vram_budget(
         );
         (kv_cache_bytes, 0u64, bpb, dsv41_slots)
     } else if let Some(hy4) = model_cfg.hy4.as_ref() {
+        let stage_range = if config.pp_size > 1 {
+            let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
+                config.pack_dir.as_path()
+            } else {
+                model_cfg.sources.pack_dir.as_path()
+            };
+            crate::hy4_config::hy4_stage_layer_range(pack_dir, config, model_cfg)
+        } else {
+            None
+        };
         hy4.compute_vram_kv_layout(
             model_cfg,
             config,
@@ -678,6 +688,7 @@ fn compute_generic_vram_budget(
             prefill_chunk,
             mtp_steps,
             prefix_ratio,
+            stage_range,
         )
     } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
         let global_main = (local_full_layers / 6).max(1);

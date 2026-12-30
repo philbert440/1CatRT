@@ -23,6 +23,9 @@ pub(super) const TAG_CLUSTER_READY: u8 = 4;
 pub(super) const TAG_STEP: u8 = 5;
 pub(super) const TAG_TOKENS: u8 = 6;
 pub(super) const TAG_SHUTDOWN: u8 = 7;
+pub(super) const TAG_HY4_MTP_PROPOSE: u8 = 8;
+pub(super) const TAG_HY4_MTP_VERIFY: u8 = 9;
+pub(super) const TAG_HY4_MTP_SYNC: u8 = 10;
 
 pub(super) const STEP_MODE_STANDARD: u8 = 0;
 pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
@@ -33,6 +36,7 @@ pub(super) const REPLY_STATUS_OK: u8 = 0;
 pub(super) const REPLY_STATUS_ERR: u8 = 1;
 pub(super) const REPLY_STATUS_PREFILL_DSPARK: u8 = 2;
 pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
+pub(super) const REPLY_STATUS_HY4_MTP: u8 = 4;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
 pub(super) const VERIFY_BATCH_BUCKETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 16];

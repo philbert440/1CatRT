@@ -362,6 +362,82 @@ impl WeightSource for SafetensorsSource {
     }
 }
 
+/// Random-access, `pread`-backed row reader over one safetensors tensor.
+///
+/// Keeps no tensor payload in memory: every `read_row_into` issues a positioned
+/// read on the shard file (the OS page cache still caches hot pages).
+pub struct TensorRowReader {
+    file: File,
+    file_offset: u64,
+    row_stride: usize,
+    total_rows: usize,
+}
+
+impl TensorRowReader {
+    pub fn open(source: &SafetensorsSource, name: &str) -> Result<Self> {
+        let e = source
+            .entries
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("tensor '{name}' not found"))?;
+        if e.meta.shape.is_empty() {
+            bail!("cannot row-read 0D scalar tensor '{name}'");
+        }
+        let total_rows = e.meta.shape[0];
+        if total_rows == 0 || e.meta.byte_len % total_rows != 0 {
+            bail!(
+                "tensor '{name}' byte_len {} is not divisible by rows {total_rows}",
+                e.meta.byte_len
+            );
+        }
+        Ok(Self {
+            file: source.shards[e.shard_idx]
+                .try_clone()
+                .with_context(|| format!("failed to clone shard fd for '{name}'"))?,
+            file_offset: e.file_offset,
+            row_stride: e.meta.byte_len / total_rows,
+            total_rows,
+        })
+    }
+
+    #[inline]
+    pub fn row_bytes(&self) -> usize {
+        self.row_stride
+    }
+
+    #[inline]
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn read_row_into(&self, row: usize, dst: &mut [u8]) -> Result<()> {
+        if row >= self.total_rows {
+            bail!(
+                "row {row} out of bounds (total_rows={})",
+                self.total_rows
+            );
+        }
+        if dst.len() != self.row_stride {
+            bail!(
+                "row buffer len {} != row stride {}",
+                dst.len(),
+                self.row_stride
+            );
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let off = self
+            .file_offset
+            .checked_add((row as u64).checked_mul(self.row_stride as u64).ok_or_else(|| {
+                anyhow::anyhow!("row offset overflow for row {row}")
+            })?)
+            .ok_or_else(|| anyhow::anyhow!("file offset overflow for row {row}"))?;
+        self.file
+            .read_exact_at(dst, off)
+            .with_context(|| format!("pread row {row} failed"))
+    }
+}
+
 /// Converts raw little-endian BF16 bytes into IEEE 754 FP16 bytes in-place into `dst_fp16_bytes`.
 pub fn bf16_to_fp16_slice(src_bf16_bytes: &[u8], dst_fp16_bytes: &mut [u8]) -> Result<()> {
     if !src_bf16_bytes.len().is_multiple_of(2) {

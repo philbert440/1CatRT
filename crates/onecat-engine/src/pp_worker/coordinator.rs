@@ -12,7 +12,7 @@ use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 use tracing::info;
 
 use crate::engine::StartupBreakdown;
@@ -21,6 +21,7 @@ use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, 
 use super::block_table_sync::SlotBlockTableSync;
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
+use super::hy4_stage::Hy4StagePool;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
@@ -47,6 +48,98 @@ pub(super) fn is_dsv41_eos(tok: i32) -> bool {
     tok == 1 || tok == 128805
 }
 
+/// Owns the local TP ranks of PP stage 0 (DeepSeek-V4.1 or Hy4).
+pub(super) enum StagePool {
+    Dsv41(LocalPpStagePool),
+    Hy4(Hy4StagePool),
+}
+
+impl StagePool {
+    fn report(&self) -> &StageReadyReport {
+        match self {
+            Self::Dsv41(p) => &p.report,
+            Self::Hy4(p) => &p.report,
+        }
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        match self {
+            Self::Dsv41(p) => p.has_vision_tower,
+            Self::Hy4(p) => p.has_vision_tower(),
+        }
+    }
+
+    fn pd_xfer_pool(&self) -> Option<Arc<super::pd_xfer::PdStageXferPool>> {
+        match self {
+            Self::Dsv41(p) => p.pd_xfer_pool(),
+            Self::Hy4(_) => None,
+        }
+    }
+
+    pub(super) fn execute_local_step(
+        &mut self,
+        frame: Arc<PpWireFrame>,
+    ) -> Result<StageStepReply> {
+        match self {
+            Self::Dsv41(p) => p.execute_local_step(frame),
+            Self::Hy4(p) => p.execute_local_step(frame),
+        }
+    }
+
+    pub(super) fn submit_local_step(&mut self, frame: Arc<PpWireFrame>) -> Result<u32> {
+        match self {
+            Self::Dsv41(p) => p.submit_local_step(frame),
+            Self::Hy4(p) => p.submit_local_step(frame),
+        }
+    }
+
+    pub(super) fn collect_local_step(&mut self) -> Result<StageStepReply> {
+        match self {
+            Self::Dsv41(p) => p.collect_local_step(),
+            Self::Hy4(p) => p.collect_local_step(),
+        }
+    }
+
+    pub(super) fn hy4_mtp_proposal(
+        &mut self,
+        wire: Arc<super::hy4_mtp_wire::Hy4MtpWire>,
+    ) -> Result<Vec<i32>> {
+        match self {
+            Self::Hy4(p) => p.hy4_mtp_proposal(wire),
+            Self::Dsv41(_) => bail!("Hy4 MTP proposal requested on DeepSeek PP stage pool"),
+        }
+    }
+
+    pub(super) fn hy4_mtp_verify(
+        &mut self,
+        wire: Arc<super::hy4_mtp_wire::Hy4MtpWire>,
+    ) -> Result<(
+        Vec<i32>,
+        Vec<i32>,
+        Vec<i32>,
+        Option<Vec<Option<crate::request::TokenLogprobInfo>>>,
+    )> {
+        match self {
+            Self::Hy4(p) => p.hy4_mtp_verify(wire),
+            Self::Dsv41(_) => bail!("Hy4 MTP verify requested on DeepSeek PP stage pool"),
+        }
+    }
+
+    pub(super) fn hy4_mtp_sync(&mut self, sync: Arc<onecat_models::MtpSyncInput>) -> Result<()> {
+        match self {
+            Self::Hy4(p) => p.hy4_mtp_sync(sync),
+            Self::Dsv41(_) => bail!("Hy4 MTP sync requested on DeepSeek PP stage pool"),
+        }
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        match self {
+            Self::Dsv41(p) => p.shutdown(),
+            Self::Hy4(p) => p.shutdown(),
+        }
+    }
+}
+
 pub(crate) struct PpClusterGeometry {
     pub(crate) usable_kv_blocks: usize,
     pub(crate) usable_gdn_slots: usize,
@@ -58,7 +151,8 @@ pub(crate) struct PpClusterGeometry {
 }
 
 pub(crate) struct PpCoordinator {
-    pub(super) stage0_pool: LocalPpStagePool,
+    pub(super) stage0_pool: StagePool,
+    pub(crate) hy4_mode: bool,
     pub(super) peer_streams: Vec<TcpStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
     pub(super) pp_size: usize,
     pub(super) dcp_size: usize,
@@ -187,10 +281,15 @@ impl PpCoordinator {
 
         // Start Stage 0's local TP4 pool (runs per-link IB NCCL init + .1cw load + CUDA Graph
         // capture in parallel with Stages 1..PP-1!).
-        let stage0_pool = LocalPpStagePool::start(config, model_cfg, plan, &link_uids, t_boot)?;
+        let hy4_mode = model_cfg.family == ModelFamily::HyV4Flash;
+        let stage0_pool = if hy4_mode {
+            StagePool::Hy4(Hy4StagePool::start(config, model_cfg, plan, &link_uids, t_boot)?)
+        } else {
+            StagePool::Dsv41(LocalPpStagePool::start(config, model_cfg, plan, &link_uids, t_boot)?)
+        };
 
         // Collect StageReadyReport from Stages 1..PP-1.
-        let mut all_reports = vec![stage0_pool.report.clone()];
+        let mut all_reports = vec![stage0_pool.report().clone()];
         for (idx, sock) in peer_streams.iter_mut().enumerate() {
             let stage_id = idx + 1;
             let (tag, payload) = read_frame(sock).with_context(|| {
@@ -243,8 +342,18 @@ impl PpCoordinator {
         }
 
         let dcp_size = plan.dcp_size.max(1);
-        let dspark_enabled =
-            config.mtp_steps > 0 && all_reports.last().is_some_and(|r| r.has_dspark);
+        let hy4_mtp_enabled = hy4_mode
+            && config.mtp_steps > 0
+            && all_reports.last().is_some_and(|r| r.has_dspark);
+        let dspark_enabled = !hy4_mode
+            && config.mtp_steps > 0
+            && all_reports.last().is_some_and(|r| r.has_dspark);
+        if hy4_mtp_enabled {
+            info!(
+                mtp_steps = config.mtp_steps,
+                "Hy4 PP DFly2.1 speculative decoding ENABLED"
+            );
+        }
         let num_spec_slots = usable_gdn_slots.max(plan.max_concurrency).max(16) + 2;
         let (staging_per_slot, staging_reserve) = if dspark_enabled {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
@@ -287,7 +396,7 @@ impl PpCoordinator {
         }
         for sock in &mut peer_streams {
             write_frame(sock, TAG_CLUSTER_READY, &ready_w.buf)?;
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(if hy4_mode { 900 } else { 300 })));
             let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
             let _ = set_tcp_busy_poll(sock, 8_000);
         }
@@ -358,7 +467,13 @@ impl PpCoordinator {
             total_file_bytes,
             aggregate_gb_per_s,
             captured_buckets: captured_buckets.clone(),
-            mtp_steps: if dspark_enabled { DSPARK_BLOCK_SIZE } else { 0 },
+            mtp_steps: if dspark_enabled {
+                DSPARK_BLOCK_SIZE
+            } else if hy4_mtp_enabled {
+                config.mtp_steps
+            } else {
+                0
+            },
             mtp_captured_buckets,
             kv_resident: Default::default(),
             l2_state_slots: 0,
@@ -366,10 +481,11 @@ impl PpCoordinator {
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
 
-        let stage0_has_vision_tower = stage0_pool.has_vision_tower;
+        let stage0_has_vision_tower = stage0_pool.has_vision_tower();
         Ok((
             Self {
                 stage0_pool,
+                hy4_mode,
                 peer_streams,
                 pp_size,
                 dcp_size,

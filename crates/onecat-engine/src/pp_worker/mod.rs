@@ -48,11 +48,22 @@ pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest
 use crate::engine::teardown_watchdog::TeardownWatchdog;
 
 use self::block_table_sync::SlotBlockTableSync;
+mod hy4_mtp_wire;
+mod hy4_stage;
+use self::hy4_stage::run_hy4_stage_worker_loop;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
     PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
     TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
 };
+
+/// Result of a Hy4 PP speculative verify round (stage 0 coordinator view).
+pub(crate) struct Hy4MtpExecResult {
+    pub drafts: Vec<i32>,
+    pub verify: Vec<i32>,
+    pub accepted_counts: Option<Vec<i32>>,
+    pub logprobs: Option<Vec<Option<crate::request::TokenLogprobInfo>>>,
+}
 
 // ============================================================================
 // Non-Zero PP Stage Worker Entrypoint (`--pp > 1 --pp-stage 1..PP-1`)
@@ -124,6 +135,17 @@ pub fn run_pp_worker_with_scheduler_config(
     }
     let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> =
         uid_payload.as_chunks::<ONECAT_NCCL_ID_BYTES>().0.to_vec();
+
+    if model_cfg.family == onecat_plan::ModelFamily::HyV4Flash {
+        return run_hy4_stage_worker_loop(
+            &config,
+            &model_cfg,
+            &plan,
+            &mut master,
+            &link_uids,
+            t_boot,
+        );
+    }
 
     let mut pool = LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, t_boot)?;
     write_frame(&mut master, TAG_STAGE_READY, &pool.report.encode())?;

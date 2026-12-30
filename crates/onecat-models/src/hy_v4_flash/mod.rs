@@ -42,6 +42,9 @@ pub struct HyV4FlashRank {
     _arena: WeightArena,
     pub(super) rank: usize,
     pub(super) tp_size: usize,
+    pub(super) start_layer: usize,
+    pub(super) end_layer: usize,
+    pub(super) total_layers: usize,
     pub(super) hy4: Hy4FlashConfig,
     pub(super) vocab_size: i32,
     pub(super) hidden_size: i32,
@@ -83,7 +86,19 @@ pub struct HyV4FlashRank {
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
     pub(self) scratch: Hy4Scratch,
+    pub(super) d_pp_recv: DeviceBuffer,
+    pub(super) d_pp_send: DeviceBuffer,
+    pub(super) pp_recv_comm: Option<Comm>,
+    pub(super) pp_send_comm: Option<Comm>,
+    pub(super) pp_recv_peer: i32,
+    pub(super) pp_send_peer: i32,
+    pub(super) pp_stage: usize,
+    pub(super) pp_size: usize,
     pub(self) dfly: Option<Hy4DflyState>,
+    /// Engram lookback tails snapshot taken before Target Verify (all PP stages).
+    pub(super) mtp_engram_snap: Vec<Vec<(usize, [i32; 2])>>,
+    /// Per-sequence verify tokens `[last_accepted, draft_0..draft_{k-1}]` for sync rollback.
+    pub(super) mtp_verify_tokens_snap: Vec<Vec<i32>>,
 }
 
 fn compute_inv_freq(rope_dim: usize, theta: f64) -> Vec<f32> {
@@ -116,7 +131,13 @@ impl HyV4FlashRank {
 
         let resolved = resolve_hy4_weights(&arena, model_cfg, &hy4, plan, rank)?;
         let num_layers = resolved.layers.len();
-        let num_sparse = hy4.num_sparse_layers();
+        let start_layer = resolved.start_layer;
+        let end_layer = resolved.end_layer;
+        let total_layers = resolved.total_layers;
+        let num_sparse = (start_layer..end_layer)
+            .filter(|&i| !hy4.is_swa_layer.get(i).copied().unwrap_or(false))
+            .count();
+        let num_swa = (end_layer - start_layer).saturating_sub(num_sparse);
         let kv_dim = hy4.kv_head_dim();
         let idx_dim = hy4.compressed_indexer_head_dim;
         let max_h_loc = hy4.swa_num_heads.max(hy4.sparse_num_heads) / tp_size;
@@ -128,8 +149,7 @@ impl HyV4FlashRank {
         let dummy_state_slot = usable_state_slots as i32;
         let total_state_slots = usable_state_slots + 1;
 
-        let num_swa = hy4.num_swa_layers();
-        let swa_paired = hy4.swa_paired_layers();
+        let swa_paired = num_swa.div_ceil(2);
         let swa_window = hy4.sliding_window.max(512);
         let num_prefix_state_slots = if num_swa > 0 && plan.enable_prefix_cache {
             plan.prefix_state.l1_gpu_slots
@@ -155,7 +175,7 @@ impl HyV4FlashRank {
 
         let kv_codec = plan.kv_codec;
         let kv_bytes_per_block =
-            hy4.kv_bytes_per_block(num_layers, block_size as u64, kv_codec) as usize;
+            hy4.kv_bytes_per_block_for(num_sparse, block_size as u64, kv_codec) as usize;
         // `plan.vram.kv_cache_bytes` includes `swa_fixed_bytes`; `plan.vram.num_kv_blocks`
         // holds the exact post-SWA-ring sparse KV block budget.
         let target_blocks = plan.vram.num_kv_blocks.max(64);
@@ -224,7 +244,15 @@ impl HyV4FlashRank {
         let total_eng_heads =
             hy4.engram_n_head_per_ngram * hy4.engram_max_ngram_size.saturating_sub(1);
         let local_eng_heads = (total_eng_heads / tp_size).max(1);
-        for (ch_idx, spec) in hy4.engram_layers.iter().enumerate() {
+        let local_engram_specs: Vec<(usize, &onecat_plan::Hy4EngramLayerSpec)> = hy4
+            .engram_layers
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| {
+                spec.layer_idx >= start_layer && spec.layer_idx < end_layer
+            })
+            .collect();
+        for (ch_idx, (_, spec)) in local_engram_specs.iter().enumerate() {
             let lt_ptr = resolved
                 .engram_lookup_tables
                 .iter()
@@ -315,7 +343,11 @@ impl HyV4FlashRank {
                 },
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
-                weight: LmHeadWeight::RawFp16(resolved.lm_head),
+                weight: if resolved.lm_head.is_null() {
+                    LmHeadWeight::Inactive
+                } else {
+                    LmHeadWeight::RawFp16(resolved.lm_head)
+                },
             },
             stream,
         )?;
@@ -378,18 +410,28 @@ impl HyV4FlashRank {
             d_workspace: sess.alloc_buffer(ws_bytes)?,
         };
 
-        let dfly = Hy4DflyState::try_load(
-            sess,
-            &arena,
-            model_cfg,
-            &hy4,
-            plan,
-            lm_head.vocab_local as usize,
-            stream,
-        )?;
+        let dfly = if end_layer == total_layers {
+            Hy4DflyState::try_load(
+                sess,
+                &arena,
+                model_cfg,
+                &hy4,
+                plan,
+                lm_head.vocab_local as usize,
+                stream,
+            )?
+        } else {
+            None
+        };
         ops_mem::stream_sync(stream)?;
+        let pp_buf_bytes = max_step_tokens * hc_u * h_u * 2;
+        let d_pp_recv = sess.alloc_buffer(pp_buf_bytes)?;
+        let d_pp_send = sess.alloc_buffer(pp_buf_bytes)?;
         info!(
             rank,
+            start_layer,
+            end_layer,
+            total_layers,
             layers = num_layers,
             sparse_layers = num_sparse,
             usable_kv_blocks,
@@ -405,6 +447,9 @@ impl HyV4FlashRank {
             _arena: arena,
             rank,
             tp_size,
+            start_layer,
+            end_layer,
+            total_layers,
             hy4,
             vocab_size,
             hidden_size,
@@ -441,8 +486,175 @@ impl HyV4FlashRank {
             step_io,
             lm_head,
             scratch,
+            d_pp_recv,
+            d_pp_send,
+            pp_recv_comm: None,
+            pp_send_comm: None,
+            pp_recv_peer: 0,
+            pp_send_peer: 1,
+            pp_stage: 0,
+            pp_size: plan.pp_size.max(1),
             dfly,
+            mtp_engram_snap: Vec::new(),
+            mtp_verify_tokens_snap: Vec::new(),
         })
+    }
+}
+
+impl HyV4FlashRank {
+    /// Attaches inter-stage PP NCCL link communicators (rank 0 only) for TP4×PP handoff.
+    pub fn attach_pp_comms(
+        &mut self,
+        pp_recv_comm: Option<Comm>,
+        pp_send_comm: Option<Comm>,
+        pp_recv_peer: i32,
+        pp_send_peer: i32,
+        pp_stage: usize,
+        pp_size: usize,
+    ) {
+        self.pp_recv_comm = pp_recv_comm;
+        self.pp_send_comm = pp_send_comm;
+        self.pp_recv_peer = pp_recv_peer;
+        self.pp_send_peer = pp_send_peer;
+        self.pp_stage = pp_stage;
+        self.pp_size = pp_size.max(1);
+    }
+
+    #[inline]
+    pub fn stage_layer_range(&self) -> (usize, usize) {
+        (self.start_layer, self.end_layer)
+    }
+
+    #[inline]
+    pub fn is_first_stage(&self) -> bool {
+        self.start_layer == 0
+    }
+
+    #[inline]
+    pub fn is_last_stage(&self) -> bool {
+        self.end_layer == self.total_layers
+    }
+
+    #[inline]
+    pub fn pp_payload_bytes(&self, num_tokens: i32) -> usize {
+        if num_tokens <= 0 {
+            return 0;
+        }
+        (num_tokens as usize)
+            * (self.hy4.hc_mult as usize)
+            * (self.hidden_size as usize)
+            * 2
+    }
+
+    /// Rank 0 receives the upstream stage's iHC streams `[T, hc, H]` FP16, then broadcasts
+    /// them across the local TP group.
+    pub fn pp_recv_before_forward(
+        &mut self,
+        tp_comm: Option<&Comm>,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.is_first_stage() || self.pp_size <= 1 || num_tokens <= 0 {
+            return Ok(());
+        }
+        let nbytes = self.pp_payload_bytes(num_tokens);
+        if nbytes > self.d_pp_recv.len() {
+            bail!("Hy4 PP recv payload {nbytes} exceeds d_pp_recv capacity");
+        }
+        if self.rank == 0 {
+            let pp_comm = self.pp_recv_comm.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("Hy4 PP stage {} rank 0 missing pp_recv_comm", self.pp_stage)
+            })?;
+            onecat_ops::comm::recv(
+                pp_comm,
+                DeviceMutPtr::from_buf(&self.d_pp_recv),
+                nbytes,
+                self.pp_recv_peer,
+                stream,
+            )?;
+        }
+        if self.tp_size > 1 {
+            let comm = crate::blocks::require_comm(tp_comm, "Hy4 PP recv TP broadcast")?;
+            onecat_ops::comm::broadcast(
+                comm,
+                DeviceMutPtr::from_buf(&self.d_pp_recv),
+                nbytes,
+                0,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Rank 0 sends this stage's packed iHC streams to the next stage.
+    pub fn pp_send_after_forward(
+        &mut self,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.is_last_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.rank != 0 {
+            return Ok(());
+        }
+        let nbytes = self.pp_payload_bytes(num_tokens);
+        if nbytes > self.d_pp_send.len() {
+            bail!("Hy4 PP send payload {nbytes} exceeds d_pp_send capacity");
+        }
+        let pp_comm = self.pp_send_comm.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Hy4 PP stage {} rank 0 missing pp_send_comm", self.pp_stage)
+        })?;
+        onecat_ops::comm::send(
+            pp_comm,
+            DevicePtr::from_buf(&self.d_pp_send),
+            nbytes,
+            self.pp_send_peer,
+            stream,
+        )?;
+        Ok(())
+    }
+}
+
+impl HyV4FlashRank {
+    /// Whether this stage owns the DFly2.1 drafter (last PP stage).
+    #[inline]
+    pub fn hy4_has_dfly(&self) -> bool {
+        self.dfly.is_some()
+    }
+
+    /// PP stage helper: prefill hidden-state handoff into DFly `d_seq_hidden`.
+    pub fn hy4_mtp_prefill_sync(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
+        if !self.hy4_has_dfly() {
+            return Ok(());
+        }
+        self.dfly_prefill_sync_impl(input, stream)
+    }
+
+    /// PP stage helper: run the DFly2.1 parallel-block draft proposal on the last stage.
+    pub fn hy4_mtp_proposal(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        round: &MtpRoundInput,
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        self.hy4_proposal_impl(sess, comm, round, stream)
+    }
+
+    /// PP stage helper: Engram snapshot + Target Verify local prefix + hidden handoff.
+    /// Returns `(drafts, verify)` on the last stage and `(drafts, [])` on earlier stages.
+    pub fn hy4_mtp_verify(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        round: &MtpRoundInput,
+        drafts: &[i32],
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.hy4_verify_impl(sess, comm, round, drafts, stream)
+    }
+
+    /// PP stage helper: commit accepted verify hidden/Engram state on every stage.
+    pub fn hy4_mtp_sync(&mut self, sync: &MtpSyncInput, stream: OnecatStream) -> Result<()> {
+        self.execute_dfly_sync_impl(sync, stream)
     }
 }
 

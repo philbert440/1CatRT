@@ -207,15 +207,22 @@ impl HyV4FlashRank {
         // 3. Absorbed MLA reading backbone KV of `target_kv_layer` + causal private `d_extra_kv`
         let softmax_scale = 1.0f32 / ((nope + rope) as f32).sqrt();
         let _ = max_kv_len;
-        let target_sparse_slot =
-            self.layers[layer.target_kv_layer]
-                .sparse_slot
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "DFly target_kv_layer {} is not a sparse layer",
-                        layer.target_kv_layer
-                    )
-                })?;
+        if layer.target_kv_layer < self.start_layer || layer.target_kv_layer >= self.end_layer {
+            anyhow::bail!(
+                "DFly target_kv_layer {} is outside this stage [{}..{})",
+                layer.target_kv_layer,
+                self.start_layer,
+                self.end_layer
+            );
+        }
+        let target_sparse_slot = self.layers[layer.target_kv_layer - self.start_layer]
+            .sparse_slot
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "DFly target_kv_layer {} is not a sparse layer",
+                    layer.target_kv_layer
+                )
+            })?;
         match &self.sparse_kv {
             SparseKvStorage::Fp16(caches) => ops_mla::attn_mla_latent_fp16(
                 &OnecatMlaLatentAttnDesc {

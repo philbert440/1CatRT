@@ -8,6 +8,7 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
@@ -50,6 +51,9 @@ impl HyV4FlashRank {
             false,
             stream,
         )?;
+        if !self.lm_head.is_active() {
+            return Ok(ForwardOutcome::Completed(ptr::null()));
+        }
         let (lm_in, lm_rows) = self.lm_head.select_lm_input(
             &self.scratch.d_block_in,
             num_seqs,
@@ -90,24 +94,38 @@ impl HyV4FlashRank {
         let h = self.hidden_size;
         let hc_mult = self.hy4.hc_mult as i32;
 
-        // 1. Token embedding lookup -> [T, H] FP16 -> broadcast into 4 iHC streams [T, 4, H] FP16
-        ops_tensor::embedding_lookup_fp16(
-            DevicePtr::from_buf(&self.step_io.d_token_ids),
-            self.embed_tokens,
-            DeviceMutPtr::from_buf(&self.scratch.d_block_in),
-            num_tokens,
-            h,
-            self.vocab_size,
-            stream,
-        )?;
-        ops_norm::ihc_init_fp16(
-            DevicePtr::from_buf(&self.scratch.d_block_in),
-            DeviceMutPtr::from_buf(&self.scratch.d_streams),
-            num_tokens,
-            h,
-            hc_mult,
-            stream,
-        )?;
+        // 1. Stage ingress: first stage embeds into iHC streams [T, hc, H] FP16;
+        //    later PP stages ingest the upstream stage payload from `d_pp_recv`.
+        if self.start_layer == 0 {
+            ops_tensor::embedding_lookup_fp16(
+                DevicePtr::from_buf(&self.step_io.d_token_ids),
+                self.embed_tokens,
+                DeviceMutPtr::from_buf(&self.scratch.d_block_in),
+                num_tokens,
+                h,
+                self.vocab_size,
+                stream,
+            )?;
+            ops_norm::ihc_init_fp16(
+                DevicePtr::from_buf(&self.scratch.d_block_in),
+                DeviceMutPtr::from_buf(&self.scratch.d_streams),
+                num_tokens,
+                h,
+                hc_mult,
+                stream,
+            )?;
+        } else {
+            let nbytes = (num_tokens as usize) * (hc_mult as usize) * (h as usize) * 2;
+            if nbytes > self.d_pp_recv.len() || nbytes > self.scratch.d_streams.len() {
+                anyhow::bail!("Hy4 PP ingress payload {nbytes} exceeds stage buffers");
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf(&self.scratch.d_streams),
+                DevicePtr::from_buf(&self.d_pp_recv),
+                nbytes,
+                stream,
+            )?;
+        }
 
         // 2. 42 Decoder layers
         for idx in 0..self.layers.len() {
@@ -199,6 +217,21 @@ impl HyV4FlashRank {
                 },
                 stream,
             )?;
+        }
+
+        if self.end_layer < self.total_layers {
+            // Non-last PP stage: export iHC streams [T, hc, H] FP16 to the next stage.
+            let nbytes = (num_tokens as usize) * (hc_mult as usize) * (h as usize) * 2;
+            if nbytes > self.d_pp_send.len() {
+                anyhow::bail!("Hy4 PP egress payload {nbytes} exceeds stage buffers");
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf(&self.d_pp_send),
+                DevicePtr::from_buf(&self.scratch.d_streams),
+                nbytes,
+                stream,
+            )?;
+            return Ok(());
         }
 
         // 3. Final iHC head collapse + fused model.norm -> [T, H] FP16 in d_block_in
