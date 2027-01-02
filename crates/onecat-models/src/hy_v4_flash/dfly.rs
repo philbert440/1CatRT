@@ -191,6 +191,7 @@ impl HyV4FlashRank {
         if let Some(ref mut tkv) = self.tiered_kv {
             tkv.stage_dfly_verify(actual_b, k1, &round.base_kv_lens);
         }
+        self.snapshot_dfly_idx_tails(round, actual_b, k1, dst_stride, stream)?;
 
         let idx_thresh =
             (self.hy4.compressed_indexer_group_topk * self.hy4.compressed_indexer_ratio) as i32;
@@ -297,46 +298,48 @@ impl HyV4FlashRank {
         if let Some(ref mut swa) = self.swa_ring {
             swa.commit_mtp_sync(&sync.accept_indices);
         }
-        let Some(ref mut dfly) = self.dfly else {
-            return Ok(());
-        };
         let num_seqs = sync.num_seqs.max(0) as usize;
         let k = sync.mtp_steps.max(0) as usize;
-        let k1 = k + 1;
-        let row_bytes = (self.hidden_size as usize) * 2;
-        let topk_bytes = dfly.target_index_topk * 4;
-        for s in 0..num_seqs {
-            let slot = sync.mtp_seq_slots.get(s).copied().unwrap_or(-1);
-            let acc_idx = SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
-            if slot >= 0 && (slot as usize) < dfly.max_batch {
-                let slot_u = slot as usize;
-                let src_row = s * k1 + acc_idx;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, slot_u * row_bytes),
-                    DevicePtr::from_buf_offset(&self.scratch.d_block_in, src_row * row_bytes),
-                    row_bytes,
-                    stream,
-                )?;
-                if dfly.last_verify_captured_topk {
-                    commit_dfly_seq_topk(&dfly.d_seq_topk, &dfly.d_cand_topk, slot_u, src_row, topk_bytes, stream)?;
-                    dfly.seq_topk_valid[slot_u] = true;
-                } else {
-                    dfly.seq_topk_valid[slot_u] = false;
+        {
+            let Some(ref mut dfly) = self.dfly else {
+                return Ok(());
+            };
+            let k1 = k + 1;
+            let row_bytes = (self.hidden_size as usize) * 2;
+            let topk_bytes = dfly.target_index_topk * 4;
+            for s in 0..num_seqs {
+                let slot = sync.mtp_seq_slots.get(s).copied().unwrap_or(-1);
+                let acc_idx = SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
+                if slot >= 0 && (slot as usize) < dfly.max_batch {
+                    let slot_u = slot as usize;
+                    let src_row = s * k1 + acc_idx;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, slot_u * row_bytes),
+                        DevicePtr::from_buf_offset(&self.scratch.d_block_in, src_row * row_bytes),
+                        row_bytes,
+                        stream,
+                    )?;
+                    if dfly.last_verify_captured_topk {
+                        commit_dfly_seq_topk(&dfly.d_seq_topk, &dfly.d_cand_topk, slot_u, src_row, topk_bytes, stream)?;
+                        dfly.seq_topk_valid[slot_u] = true;
+                    } else {
+                        dfly.seq_topk_valid[slot_u] = false;
+                    }
                 }
-            }
-            // Restore pre-verify Engram tail and advance strictly by accepted tokens `[0..=acc_idx]`.
-            if let Some(v_toks) = dfly.verify_tokens_snap.get(s) {
-                let keep = (acc_idx + 1).min(v_toks.len());
-                for (c_idx, ch) in self.engram_channels.iter_mut().enumerate() {
-                    if let Some(&(eng_slot, old_hist)) =
-                        dfly.engram_snap.get(c_idx).and_then(|v| v.get(s))
-                    {
-                        ch.restore_and_advance_slot(eng_slot, old_hist, &v_toks[..keep]);
+                // Restore pre-verify Engram tail and advance strictly by accepted tokens `[0..=acc_idx]`.
+                if let Some(v_toks) = dfly.verify_tokens_snap.get(s) {
+                    let keep = (acc_idx + 1).min(v_toks.len());
+                    for (c_idx, ch) in self.engram_channels.iter_mut().enumerate() {
+                        if let Some(&(eng_slot, old_hist)) =
+                            dfly.engram_snap.get(c_idx).and_then(|v| v.get(s))
+                        {
+                            ch.restore_and_advance_slot(eng_slot, old_hist, &v_toks[..keep]);
+                        }
                     }
                 }
             }
         }
-        Ok(())
+        self.rollback_dfly_idx_tails(sync, num_seqs, k, stream)
     }
 
     #[allow(clippy::too_many_arguments)]

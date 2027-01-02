@@ -51,6 +51,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<Vec<Value>>,
     pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 impl ChatMessage {
@@ -95,13 +97,17 @@ impl ChatMessage {
         } else {
             self.role
         };
+        let reasoning_content = self
+            .reasoning_content
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.reasoning.filter(|s| !s.is_empty()));
         Ok(TemplateMessage {
             role,
             content: text,
             name: self.name,
             tool_call_id: self.tool_call_id,
             tool_calls: tool_calls.filter(|v| !v.is_empty()),
-            reasoning_content: self.reasoning_content,
+            reasoning_content,
             images,
             media,
             response_items: Vec::new(),
