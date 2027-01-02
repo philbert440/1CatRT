@@ -3,17 +3,23 @@
 // 1CatRT — Hy4 / Hy4.1-Flash DFly2.1 CUDA Graph Capture/Replay & 1-Hop Top1x Argmax Helpers.
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
+use std::ptr;
+
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, OnecatCommTransport, OnecatDtype,
-    OnecatStream,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, OnecatCommTransport,
+    OnecatCompressedIndexPoolDesc, OnecatDtype, OnecatStream,
 };
 use tracing::warn;
 
-use crate::blocks::{UnifiedLmHead, require_comm};
+use crate::blocks::{SpecRoundHelpers, UnifiedLmHead, require_comm};
+use crate::{MtpRoundInput, MtpSyncInput};
+
+use super::HyV4FlashRank;
 
 const DFLY_DRAFT_GRAPH_BASE: u64 = 0xD000_0000_0000_0000;
 const DFLY_VERIFY_GRAPH_BASE: u64 = 0xD100_0000_0000_0000;
@@ -313,4 +319,229 @@ where
     );
     body()?;
     Ok((true, true))
+}
+
+impl HyV4FlashRank {
+    /// Snapshots per-sequence compressed-indexer tail rings before DFly2.1 Target Verify
+    /// so partial acceptance (`acc_idx < k`) can restore and replay only accepted tokens.
+    pub(super) fn snapshot_dfly_idx_tails(
+        &mut self,
+        round: &MtpRoundInput,
+        actual_b: usize,
+        k1: usize,
+        bt_stride: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(ref mut dfly) = self.dfly else {
+            return Ok(());
+        };
+        let num_sparse = self.idx_tail_rings.len();
+        if num_sparse == 0
+            || dfly.d_idx_tail_snap.len() != num_sparse
+            || dfly.d_idx_tail_pos_snap.len() != num_sparse
+        {
+            dfly.verify_idx_valid = false;
+            return Ok(());
+        }
+        let ratio = self.hy4.compressed_indexer_ratio.max(1);
+        let idx_dim = self.hy4.compressed_indexer_head_dim;
+        let slot_ring_bytes = ratio * idx_dim * 4;
+        let slot_pos_bytes = 3 * 4;
+
+        dfly.verify_idx_slots.clear();
+        dfly.verify_idx_slots.reserve(actual_b);
+        for s in 0..actual_b {
+            let slot = round
+                .state_slots
+                .get(s)
+                .copied()
+                .unwrap_or(self.dummy_state_slot);
+            dfly.verify_idx_slots.push(slot);
+            if slot < 0 || (slot as usize) > self.usable_state_slots {
+                continue;
+            }
+            let slot_u = slot as usize;
+            for s_slot in 0..num_sparse {
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(
+                        &dfly.d_idx_tail_snap[s_slot],
+                        s * slot_ring_bytes,
+                    ),
+                    DevicePtr::from_buf_offset(
+                        &self.idx_tail_rings[s_slot],
+                        slot_u * slot_ring_bytes,
+                    ),
+                    slot_ring_bytes,
+                    stream,
+                )?;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(
+                        &dfly.d_idx_tail_pos_snap[s_slot],
+                        s * slot_pos_bytes,
+                    ),
+                    DevicePtr::from_buf_offset(
+                        &self.idx_tail_pos_rings[s_slot],
+                        slot_u * slot_pos_bytes,
+                    ),
+                    slot_pos_bytes,
+                    stream,
+                )?;
+            }
+        }
+        dfly.verify_k1 = k1;
+        dfly.verify_bt_stride = bt_stride;
+        dfly.verify_idx_valid = true;
+        Ok(())
+    }
+
+    /// Restores pre-verify compressed-indexer tail rings and replays `compressed_indexer_pool_fp16`
+    /// strictly for accepted tokens `[0..=acc_idx]` on sequences with partial acceptance (`acc_idx < k`).
+    pub(super) fn rollback_dfly_idx_tails(
+        &mut self,
+        sync: &MtpSyncInput,
+        num_seqs: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (verify_valid, k1, bt_stride, slots_len) = match self.dfly.as_mut() {
+            Some(d) => {
+                let v = d.verify_idx_valid;
+                d.verify_idx_valid = false;
+                (v, d.verify_k1, d.verify_bt_stride, d.verify_idx_slots.len())
+            }
+            None => return Ok(()),
+        };
+        let num_sparse = self.idx_tail_rings.len();
+        if !verify_valid || num_sparse == 0 || k1 != k + 1 || slots_len < num_seqs {
+            return Ok(());
+        }
+        let Some(ref dfly) = self.dfly else {
+            return Ok(());
+        };
+        if dfly.d_idx_tail_snap.len() != num_sparse
+            || dfly.d_idx_tail_pos_snap.len() != num_sparse
+            || dfly.d_verify_idx_ktok.len() != num_sparse
+        {
+            return Ok(());
+        }
+
+        let mut partial_seqs = Vec::new();
+        let mut h_qsl = vec![0i32; num_seqs * 2];
+        for s in 0..num_seqs {
+            let acc_idx = SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
+            if acc_idx >= k {
+                continue;
+            }
+            let slot = dfly.verify_idx_slots[s];
+            if slot < 0 || (slot as usize) > self.usable_state_slots {
+                continue;
+            }
+            h_qsl[s * 2] = 0;
+            h_qsl[s * 2 + 1] = (acc_idx + 1) as i32;
+            partial_seqs.push((s, slot as usize));
+        }
+        if partial_seqs.is_empty() {
+            return Ok(());
+        }
+        dfly.d_idx_replay_qsl.copy_from_host_slice(&h_qsl, stream)?;
+
+        let ratio_u = self.hy4.compressed_indexer_ratio.max(1);
+        let idx_dim_u = self.hy4.compressed_indexer_head_dim;
+        let ratio = ratio_u as i32;
+        let idx_dim = idx_dim_u as i32;
+        let qk_rope = self.hy4.qk_rope_head_dim as i32;
+        let [_, ms1, ms2] = self.mrope_section;
+        let slot_ring_bytes = ratio_u * idx_dim_u * 4;
+        let slot_pos_bytes = 3 * 4;
+        let inv_freq = self.d_inv_freq_sparse.as_ptr().cast::<f32>();
+
+        for (s, slot_u) in partial_seqs {
+            let tok_off = s * k1;
+            let ktok_off_bytes = tok_off * idx_dim_u * 2;
+            let pos_ptr =
+                DevicePtr::from_buf_offset(&self.step_io.d_positions, tok_off * 4).as_typed_ptr::<i32>();
+            let mrope_ptr = if self.step_io.has_active_mrope {
+                self.step_io
+                    .d_mrope_positions
+                    .as_ref()
+                    .map_or(ptr::null(), |b| {
+                        DevicePtr::from_buf_offset(b, tok_off * 3 * 4).as_typed_ptr::<i32>()
+                    })
+            } else {
+                ptr::null()
+            };
+            let bt_ptr = DevicePtr::from_buf_offset(&self.step_io.d_block_table, s * bt_stride * 4)
+                .as_typed_ptr::<i32>();
+            let slot_ptr =
+                DevicePtr::from_buf_offset(&self.step_io.d_state_slots, s * 4).as_typed_ptr::<i32>();
+            let qsl_ptr =
+                DevicePtr::from_buf_offset(&dfly.d_idx_replay_qsl, s * 2 * 4).as_typed_ptr::<i32>();
+
+            for layer in &self.layers {
+                let (Some(s_slot), Some(idx_w)) = (layer.sparse_slot, layer.attn.indexer.as_ref())
+                else {
+                    continue;
+                };
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(
+                        &self.idx_tail_rings[s_slot],
+                        slot_u * slot_ring_bytes,
+                    ),
+                    DevicePtr::from_buf_offset(
+                        &dfly.d_idx_tail_snap[s_slot],
+                        s * slot_ring_bytes,
+                    ),
+                    slot_ring_bytes,
+                    stream,
+                )?;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(
+                        &self.idx_tail_pos_rings[s_slot],
+                        slot_u * slot_pos_bytes,
+                    ),
+                    DevicePtr::from_buf_offset(
+                        &dfly.d_idx_tail_pos_snap[s_slot],
+                        s * slot_pos_bytes,
+                    ),
+                    slot_pos_bytes,
+                    stream,
+                )?;
+                ops_mla::compressed_indexer_pool_fp16(
+                    &OnecatCompressedIndexPoolDesc {
+                        k_tok_fp16: DevicePtr::from_buf_offset(
+                            &dfly.d_verify_idx_ktok[s_slot],
+                            ktok_off_bytes,
+                        )
+                        .as_ptr(),
+                        key_val_w_fp32: idx_w.k_val.as_typed_ptr::<f32>(),
+                        key_gate_w_fp32: idx_w.k_gate.as_typed_ptr::<f32>(),
+                        intra_group_ape_fp32: idx_w.ape.as_typed_ptr::<f32>(),
+                        key_norm_w_fp32: idx_w.k_norm.as_typed_ptr::<f32>(),
+                        inv_freq_fp32: inv_freq,
+                        query_start_loc: qsl_ptr,
+                        state_slots: slot_ptr,
+                        positions: pos_ptr,
+                        mrope_pos3: mrope_ptr,
+                        block_table: bt_ptr,
+                        tail_ring_fp32: self.idx_tail_rings[s_slot].as_mut_ptr().cast::<f32>(),
+                        tail_pos_ring_i32: self.idx_tail_pos_rings[s_slot]
+                            .as_mut_ptr()
+                            .cast::<i32>(),
+                        index_cache_fp16: self.idx_caches[s_slot].as_mut_ptr(),
+                        num_seqs: 1,
+                        max_blocks_per_seq: bt_stride as i32,
+                        block_size: self.block_size,
+                        ratio,
+                        dim: idx_dim,
+                        rope_dim: qk_rope,
+                        eps: self.rms_eps,
+                        mrope_s1: ms1,
+                        mrope_s2: ms2,
+                    },
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }

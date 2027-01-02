@@ -302,3 +302,34 @@ fn a_checkpoint_without_a_template_uses_the_built_in_one() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn chat_message_accepts_reasoning_field_fallback() {
+    let cases = [
+        (
+            json!({"role": "assistant", "content": "ok", "reasoning_content": "rc"}),
+            Some("rc"),
+        ),
+        (
+            json!({"role": "assistant", "content": "ok", "reasoning": "r"}),
+            Some("r"),
+        ),
+        (
+            json!({"role": "assistant", "content": "ok", "reasoning_content": "", "reasoning": "r"}),
+            Some("r"),
+        ),
+        (
+            json!({"role": "assistant", "content": "ok", "reasoning_content": "rc", "reasoning": "r"}),
+            Some("rc"),
+        ),
+        (
+            json!({"role": "assistant", "content": "ok", "reasoning": ""}),
+            None,
+        ),
+    ];
+    for (input, expected) in cases {
+        let msg: ChatMessage = serde_json::from_value(input.clone()).unwrap();
+        let tmpl = msg.try_into_template_message().unwrap();
+        assert_eq!(tmpl.reasoning_content.as_deref(), expected, "{input}");
+    }
+}

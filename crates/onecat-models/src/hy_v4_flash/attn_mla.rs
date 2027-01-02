@@ -354,6 +354,18 @@ impl HyV4FlashRank {
                     },
                     stream,
                 )?;
+                if logit_token_indices.is_none()
+                    && let Some(ref dfly) = self.dfly
+                    && let Some(dst_ktok) = dfly.d_verify_idx_ktok.get(s_slot)
+                    && (num_tokens as usize) <= dfly.max_batch * (dfly.steps + 1)
+                {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf(dst_ktok),
+                        self.scratch.idx_ktok(),
+                        (num_tokens as usize) * (idx_dim as usize) * 2,
+                        stream,
+                    )?;
+                }
                 ops_mla::compressed_indexer_pool_fp16(
                     &OnecatCompressedIndexPoolDesc {
                         k_tok_fp16: self.scratch.idx_ktok().as_ptr(),

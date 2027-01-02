@@ -104,6 +104,15 @@ pub(super) struct Hy4DflyState {
     // Engram history snapshot taken before Target Verify for exact rollback on partial accept
     pub(super) engram_snap: Vec<Vec<(usize, [i32; 2])>>,
     pub(super) verify_tokens_snap: Vec<Vec<i32>>,
+    // Compressed-indexer tail ring snapshot + captured verify k_tok for exact rollback on partial accept
+    pub(super) d_idx_tail_snap: Vec<DeviceBuffer>,
+    pub(super) d_idx_tail_pos_snap: Vec<DeviceBuffer>,
+    pub(super) d_verify_idx_ktok: Vec<DeviceBuffer>,
+    pub(super) d_idx_replay_qsl: DeviceBuffer,
+    pub(super) verify_idx_slots: Vec<i32>,
+    pub(super) verify_k1: usize,
+    pub(super) verify_bt_stride: usize,
+    pub(super) verify_idx_valid: bool,
     pub(super) graph_seen: HashSet<u64>,
     pub(super) graph_failed: HashSet<u64>,
     pub(super) p2p_primed: bool,
@@ -255,6 +264,18 @@ impl Hy4DflyState {
             d_seq_topk.push(sess.alloc_zeroed(max_batch * target_index_topk * 4, stream)?);
             d_step_topk.push(sess.alloc_zeroed(max_bw * target_index_topk * 4, stream)?);
         }
+        let num_sparse = hy4.num_sparse_layers();
+        let idx_ratio = hy4.compressed_indexer_ratio.max(1);
+        let idx_dim = hy4.compressed_indexer_head_dim;
+        let mut d_idx_tail_snap = Vec::with_capacity(num_sparse);
+        let mut d_idx_tail_pos_snap = Vec::with_capacity(num_sparse);
+        let mut d_verify_idx_ktok = Vec::with_capacity(num_sparse);
+        for _ in 0..num_sparse {
+            d_idx_tail_snap.push(sess.alloc_zeroed(max_batch * idx_ratio * idx_dim * 4, stream)?);
+            d_idx_tail_pos_snap.push(sess.alloc_zeroed(max_batch * 3 * 4, stream)?);
+            d_verify_idx_ktok.push(sess.alloc_zeroed(max_cand_rows * idx_dim * 2, stream)?);
+        }
+        let d_idx_replay_qsl = sess.alloc_zeroed(max_batch * 2 * 4, stream)?;
         Ok(Some(Self {
             steps,
             max_batch,
@@ -306,6 +327,14 @@ impl Hy4DflyState {
             d_drafts_sm: sess.alloc_zeroed(max_bw * 4, stream)?,
             engram_snap: Vec::new(),
             verify_tokens_snap: Vec::new(),
+            d_idx_tail_snap,
+            d_idx_tail_pos_snap,
+            d_verify_idx_ktok,
+            d_idx_replay_qsl,
+            verify_idx_slots: Vec::new(),
+            verify_k1: 0,
+            verify_bt_stride: 0,
+            verify_idx_valid: false,
             graph_seen: HashSet::new(),
             graph_failed: HashSet::new(),
             p2p_primed: false,
